@@ -4,6 +4,8 @@ workflows:
     max_build_duration: 45
     instance_type: linux_x2
     environment:
+      groups:
+        - nova_secrets
       java: 17
       vars:
         PACKAGE_NAME: "com.nova.assistant"
@@ -39,6 +41,8 @@ workflows:
     max_build_duration: 60
     instance_type: linux_x2
     environment:
+      groups:
+        - nova_secrets
       android_signing:
         - nova_keystore
       java: 17
