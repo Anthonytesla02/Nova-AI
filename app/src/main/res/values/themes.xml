@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.NovaAssistant" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#FF070A10</item>
+        <item name="android:navigationBarColor">#FF070A10</item>
+        <item name="android:windowBackground">#FF070A10</item>
+    </style>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "Nova AI Android Assistant",
+  "description": "Native Kotlin and Jetpack Compose AI personal assistant for Android with floating animated avatar, Gemini reasoning, voice I/O, Room persistence, and AccessibilityService automation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

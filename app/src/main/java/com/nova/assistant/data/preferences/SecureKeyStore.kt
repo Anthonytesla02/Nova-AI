@@ -1,0 +1,53 @@
+package com.nova.assistant.data.preferences
+
+import android.content.Context
+import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import com.nova.assistant.BuildConfig
+
+class SecureKeyStore(context: Context) {
+
+    private val prefs: SharedPreferences = runCatching {
+        val masterKey = MasterKey.Builder(context.applicationContext)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        EncryptedSharedPreferences.create(
+            context.applicationContext,
+            "nova_encrypted_keys",
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    }.getOrElse {
+        context.applicationContext.getSharedPreferences("nova_keys_fallback", Context.MODE_PRIVATE)
+    }
+
+    fun saveGroqApiKey(apiKey: String) {
+        prefs.edit().putString(KEY_GROQ_API, apiKey.trim()).apply()
+    }
+
+    fun getUserGroqApiKey(): String {
+        return prefs.getString(KEY_GROQ_API, "").orEmpty().trim()
+    }
+
+    fun getEffectiveGroqApiKey(): String {
+        val userKey = getUserGroqApiKey()
+        if (userKey.isNotEmpty()) return userKey
+        return BuildConfig.GROQ_API_KEY.trim()
+    }
+
+    fun hasConfiguredKey(): Boolean = getEffectiveGroqApiKey().isNotEmpty()
+
+    fun isUsingBuildConfigKey(): Boolean {
+        return getUserGroqApiKey().isEmpty() && BuildConfig.GROQ_API_KEY.isNotBlank()
+    }
+
+    fun clearGroqApiKey() {
+        prefs.edit().remove(KEY_GROQ_API).apply()
+    }
+
+    companion object {
+        private const val KEY_GROQ_API = "groq_api_key"
+    }
+}
