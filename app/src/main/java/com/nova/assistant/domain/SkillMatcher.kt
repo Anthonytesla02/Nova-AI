@@ -97,11 +97,11 @@ object SkillMatcher {
             val keyEscaped = Regex.escape(param.key)
             val labelEscaped = Regex.escape(param.label)
             val kvRegex = Regex(
-                pattern = "(?:$keyEscaped|$labelEscaped)\\s*(?:=|:|is|as)\\s*\"?([^\"]+?)\"?(?:,|\\.|\\band\\b|$)",
+                pattern = "(?:$keyEscaped|$labelEscaped)\\s*(?:=|:|is|as)\\s*(?:\"([^\"]+)\"|(.+?))(?:\\s*,|\\s+and\\b|\\.(?=\\s|$)|$)",
                 option = RegexOption.IGNORE_CASE
             )
             kvRegex.find(query)?.let { match ->
-                val value = match.groupValues[1].trim()
+                val value = match.groupValues[1].ifEmpty { match.groupValues[2] }.trim()
                 if (value.isNotEmpty()) {
                     result[param.key] = value
                 }
