@@ -30,8 +30,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nova.assistant.domain.AvatarCueType
@@ -59,10 +58,9 @@ fun NovaAvatarCanvas(
     dragVelocity: Offset = Offset.Zero,
     compactMode: Boolean = false
 ) {
-    val config = LocalConfiguration.current
-    val density = LocalDensity.current
-    val screenWidthPx = with(density) { config.screenWidthDp.dp.toPx() }
-    val screenHeightPx = with(density) { config.screenHeightDp.dp.toPx() }
+    val displayMetrics = LocalContext.current.resources.displayMetrics
+    val screenWidthPx = displayMetrics.widthPixels.toFloat().coerceAtLeast(320f)
+    val screenHeightPx = displayMetrics.heightPixels.toFloat().coerceAtLeast(480f)
 
     val infiniteTransition = rememberInfiniteTransition(label = "nova_orb_character")
 

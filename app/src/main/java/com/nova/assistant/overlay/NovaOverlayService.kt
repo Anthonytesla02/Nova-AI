@@ -138,8 +138,14 @@ class NovaOverlayService : Service() {
             return
         }
 
-        attachOverlayView()
-        coordinator.setOverlayRunning(true)
+        runCatching {
+            attachOverlayView()
+            coordinator.setOverlayRunning(true)
+        }.onFailure {
+            detachOverlayView()
+            coordinator.setOverlayRunning(false)
+            stopSelf()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -151,7 +157,7 @@ class NovaOverlayService : Service() {
             ACTION_EXPAND -> setExpanded(true)
             ACTION_MINIMIZE -> setExpanded(false)
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -260,6 +266,9 @@ class NovaOverlayService : Service() {
             }
         }.apply {
             setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setViewTreeLifecycleOwner(owner)
+            setViewTreeViewModelStoreOwner(owner)
+            setViewTreeSavedStateRegistryOwner(owner)
         }
 
         val view = ComposeView(this).apply {
@@ -315,7 +324,9 @@ class NovaOverlayService : Service() {
         runCatching {
             windowManager.updateViewLayout(container, params)
         }
-        container.post { publishOverlayCenter() }
+        container.post {
+            setWindowPositionExact(exactWindowX, exactWindowY)
+        }
     }
 
     private fun moveWindowBy(dx: Float, dy: Float) {
