@@ -8,6 +8,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -28,6 +33,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -36,6 +42,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.nova.assistant.domain.DemonstrationRecordingState
 import com.nova.assistant.ui.components.ExternalActionApprovalDialog
+import com.nova.assistant.ui.components.NovaSplashScreen
 import com.nova.assistant.ui.components.SkillConfirmationDialog
 import com.nova.assistant.ui.components.SkillParametersDialog
 import com.nova.assistant.ui.components.UserAssistanceDialog
@@ -61,7 +68,19 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             NovaTheme {
-                NovaRootShell(coordinator = coordinator)
+                var showSplash by rememberSaveable { mutableStateOf(true) }
+                Box(modifier = Modifier.fillMaxSize()) {
+                    NovaRootShell(coordinator = coordinator)
+                    AnimatedVisibility(
+                        visible = showSplash,
+                        exit = fadeOut(animationSpec = tween(360)) +
+                            scaleOut(targetScale = 1.05f, animationSpec = tween(360))
+                    ) {
+                        NovaSplashScreen(
+                            onFinished = { showSplash = false }
+                        )
+                    }
+                }
             }
         }
     }

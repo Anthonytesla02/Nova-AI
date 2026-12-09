@@ -1,23 +1,76 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Soft mint-cyan ground shadow oval beneath Nova orb (scaled within 66dp safe zone) -->
+    <path android:pathData="M34,75.5a20,4.5 0 1,0 40,0a20,4.5 0 1,0 -40,0z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="75.5"
+                android:gradientRadius="20"
+                android:type="radial">
+                <item android:color="#6E24E8A6" android:offset="0.0" />
+                <item android:color="#2424E8A6" android:offset="0.55" />
+                <item android:color="#0024E8A6" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Luminous cyan-to-mint spherical orb body -->
+    <path android:pathData="M54,27a23.5,23.5 0 1,0 0,47a23.5,23.5 0 1,0 0,-47z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="72.3"
+                android:endY="68.8"
+                android:startX="37.1"
+                android:startY="32.2"
+                android:type="linear">
+                <item android:color="#FF09D1F9" android:offset="0.0" />
+                <item android:color="#FF15DFD2" android:offset="0.50" />
+                <item android:color="#FF2CEE9D" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Soft top-left specular bloom -->
+    <path android:pathData="M54,27a23.5,23.5 0 1,0 0,47a23.5,23.5 0 1,0 0,-47z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="47.4"
+                android:centerY="42.5"
+                android:gradientRadius="18.3"
+                android:type="radial">
+                <item android:color="#38FFFFFF" android:offset="0.0" />
+                <item android:color="#00FFFFFF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle lower-right rim shading for spherical depth -->
+    <path android:pathData="M54,27a23.5,23.5 0 1,0 0,47a23.5,23.5 0 1,0 0,-47z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="50.5"
+                android:centerY="46.3"
+                android:gradientRadius="24.7"
+                android:type="radial">
+                <item android:color="#00065F46" android:offset="0.62" />
+                <item android:color="#24065F46" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Left pill eye (rounded vertical capsule) -->
     <path
-        android:fillColor="#00000000"
-        android:pathData="M54,24a30,30 0 1,0 0,60a30,30 0 1,0 0,-60z"
-        android:strokeWidth="3.5"
-        android:strokeColor="#38BDF8" />
+        android:fillColor="#FAFFFFFF"
+        android:pathData="M47,42.7 A2.6,2.6 0 0,1 49.6,45.3 L49.6,52.1 A2.6,2.6 0 0,1 44.4,52.1 L44.4,45.3 A2.6,2.6 0 0,1 47,42.7 Z" />
+
+    <!-- Right pill eye (rounded vertical capsule) -->
     <path
-        android:fillColor="#38BDF8"
-        android:pathData="M43,49a4,4 0 1,0 0,8a4,4 0 1,0 0,-8z" />
-    <path
-        android:fillColor="#38BDF8"
-        android:pathData="M65,49a4,4 0 1,0 0,8a4,4 0 1,0 0,-8z" />
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M44,64 Q54,71 64,64"
-        android:strokeWidth="3"
-        android:strokeColor="#818CF8"
-        android:strokeLineCap="round" />
+        android:fillColor="#FAFFFFFF"
+        android:pathData="M61,42.7 A2.6,2.6 0 0,1 63.6,45.3 L63.6,52.1 A2.6,2.6 0 0,1 58.4,52.1 L58.4,45.3 A2.6,2.6 0 0,1 61,42.7 Z" />
 </vector>
