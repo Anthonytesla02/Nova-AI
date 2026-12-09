@@ -76,12 +76,14 @@ object GeminiLiveProtocol {
         discoveredLiveModels: List<String> = emptyList()
     ): String? {
         val cleanFailed = normalizeModelId(failedModel)
-        val candidates = buildList {
-            addAll(discoveredLiveModels.map { normalizeModelId(it) })
-            add(FALLBACK_LIVE_MODEL)
-            add(DEFAULT_LIVE_MODEL)
-        }.distinct().filterNot { it.equals(cleanFailed, ignoreCase = true) }
-        return candidates.firstOrNull()
+        val candidates = if (discoveredLiveModels.isNotEmpty()) {
+            discoveredLiveModels.map { normalizeModelId(it) }
+        } else {
+            listOf(FALLBACK_LIVE_MODEL, DEFAULT_LIVE_MODEL)
+        }
+        return candidates
+            .distinct()
+            .firstOrNull { !it.equals(cleanFailed, ignoreCase = true) }
     }
 
     fun buildDirectWebSocketUrl(apiKey: String): String {

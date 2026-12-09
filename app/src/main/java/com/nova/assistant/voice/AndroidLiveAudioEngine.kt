@@ -17,6 +17,7 @@ import android.os.Build
 import com.nova.assistant.domain.LiveAudioOutputMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
@@ -66,6 +67,7 @@ class AndroidLiveAudioEngine(private val context: Context) {
     var onAudioFocusLost: (() -> Unit)? = null
     var onAudioError: ((String) -> Unit)? = null
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @SuppressLint("MissingPermission")
     fun startDuplexAudio(
         outputMode: LiveAudioOutputMode,
