@@ -57,7 +57,37 @@ class SecureKeyStore(context: Context) {
         prefs.edit().remove(KEY_GROQ_API).apply()
     }
 
+    fun saveGeminiApiKey(apiKey: String) {
+        val clean = apiKey.trim()
+        if (clean.isEmpty()) {
+            prefs.edit().remove(KEY_GEMINI_API).apply()
+        } else {
+            prefs.edit().putString(KEY_GEMINI_API, clean).apply()
+        }
+    }
+
+    fun getUserGeminiApiKey(): String {
+        return prefs.getString(KEY_GEMINI_API, "").orEmpty().trim()
+    }
+
+    fun hasGeminiApiKey(): Boolean = getUserGeminiApiKey().isNotEmpty()
+
+    fun getMaskedGeminiKeyPreview(): String {
+        val key = getUserGeminiApiKey()
+        if (key.isEmpty()) return ""
+        return if (key.length >= 10) {
+            "${key.take(4)}••••${key.takeLast(4)}"
+        } else {
+            "••••${key.takeLast(2)}"
+        }
+    }
+
+    fun clearGeminiApiKey() {
+        prefs.edit().remove(KEY_GEMINI_API).apply()
+    }
+
     companion object {
         private const val KEY_GROQ_API = "groq_api_key"
+        private const val KEY_GEMINI_API = "gemini_api_key"
     }
 }

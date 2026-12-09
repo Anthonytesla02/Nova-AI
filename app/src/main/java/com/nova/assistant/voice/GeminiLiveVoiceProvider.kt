@@ -1,0 +1,748 @@
+package com.nova.assistant.voice
+
+import android.content.Context
+import android.util.Base64
+import com.nova.assistant.data.preferences.NovaSettings
+import com.nova.assistant.domain.LiveAudioOutputMode
+import com.nova.assistant.domain.LivePromptBuilder
+import com.nova.assistant.domain.LiveVoiceState
+import com.nova.assistant.domain.SupportedLanguage
+import com.nova.assistant.domain.TranslatorDetectionState
+import com.nova.assistant.domain.VoiceSessionMode
+import com.nova.assistant.domain.VoiceTranscriptEntry
+import com.nova.assistant.domain.VoiceTranscriptSpeaker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+
+data class LiveSessionRequestConfig(
+    val mode: VoiceSessionMode,
+    val settings: NovaSettings,
+    val memorySnapshot: String?,
+    val tokenEndpointUrl: String,
+    val userGeminiApiKey: String
+)
+
+class GeminiLiveVoiceProvider(
+    context: Context,
+    private val onExecuteDeviceCommand: suspend (String) -> String
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val audioEngine = AndroidLiveAudioEngine(context.applicationContext)
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+    private val _liveVoiceState = MutableStateFlow(LiveVoiceState.DISCONNECTED)
+    val liveVoiceState: StateFlow<LiveVoiceState> = _liveVoiceState.asStateFlow()
+
+    private val _sessionMode = MutableStateFlow(VoiceSessionMode.COMPANION)
+    val sessionMode: StateFlow<VoiceSessionMode> = _sessionMode.asStateFlow()
+
+    private val _rmsLevel = MutableStateFlow(0f)
+    val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
+
+    private val _transcripts = MutableStateFlow<List<VoiceTranscriptEntry>>(emptyList())
+    val transcripts: StateFlow<List<VoiceTranscriptEntry>> = _transcripts.asStateFlow()
+
+    private val _translatorDetection = MutableStateFlow(TranslatorDetectionState())
+    val translatorDetection: StateFlow<TranslatorDetectionState> = _translatorDetection.asStateFlow()
+
+    private val _connectionDetail = MutableStateFlow<String?>(null)
+    val connectionDetail: StateFlow<String?> = _connectionDetail.asStateFlow()
+
+    private val _errorMessage = MutableStateFlow<String?>(null)
+    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+
+    private val _activeModel = MutableStateFlow(GeminiLiveProtocol.DEFAULT_LIVE_MODEL)
+    val activeModel: StateFlow<String> = _activeModel.asStateFlow()
+
+    private val sessionGen = AtomicLong(0L)
+    private var activeWebSocket: WebSocket? = null
+    private var connectJob: Job? = null
+    private var reconnectJob: Job? = null
+
+    @Volatile
+    private var currentConfig: LiveSessionRequestConfig? = null
+
+    @Volatile
+    private var resumptionHandle: String? = null
+
+    @Volatile
+    private var setupCompleted = false
+
+    @Volatile
+    private var isPaused = false
+
+    @Volatile
+    private var isModelAudioPlaying = false
+
+    @Volatile
+    private var endedExplicitly = true
+
+    @Volatile
+    private var consecutiveHighMicFrames = 0
+
+    @Volatile
+    private var reconnectAttempts = 0
+
+    private val attemptedModels = mutableSetOf<String>()
+    private var discoveredLiveModels: List<String> = emptyList()
+
+    private var lastOutputSnippet: String = ""
+    private var lastOutputTimestampMs: Long = 0L
+
+    private var activeInputEntryId: String? = null
+    private var activeOutputEntryId: String? = null
+
+    init {
+        audioEngine.onMicLevelUpdated = { rms ->
+            _rmsLevel.value = rms
+        }
+        audioEngine.onPlaybackStateChanged = { playing ->
+            isModelAudioPlaying = playing
+            if (playing && !isPaused && setupCompleted && !endedExplicitly) {
+                _liveVoiceState.value = LiveVoiceState.SPEAKING
+            } else if (!playing && !isPaused && setupCompleted && !endedExplicitly &&
+                _liveVoiceState.value == LiveVoiceState.SPEAKING
+            ) {
+                _liveVoiceState.value = LiveVoiceState.LISTENING
+            }
+        }
+        audioEngine.onAudioChunkCaptured = { pcmBytes, rms ->
+            val ws = activeWebSocket
+            if (ws != null && setupCompleted && !isPaused && !endedExplicitly) {
+                if (isModelAudioPlaying && rms > 0.34f) {
+                    consecutiveHighMicFrames++
+                    if (consecutiveHighMicFrames >= 4) {
+                        consecutiveHighMicFrames = 0
+                        audioEngine.flushPlayback()
+                        if (_liveVoiceState.value == LiveVoiceState.SPEAKING) {
+                            _liveVoiceState.value = LiveVoiceState.LISTENING
+                        }
+                    }
+                } else {
+                    consecutiveHighMicFrames = 0
+                }
+
+                val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
+                ws.send(GeminiLiveProtocol.buildRealtimeAudioFrame(b64))
+            }
+        }
+        audioEngine.onAudioFocusLost = {
+            if (!isPaused && !endedExplicitly) {
+                pauseSession("Paused automatically because another app took audio focus.")
+            }
+        }
+        audioEngine.onAudioError = { msg ->
+            if (!endedExplicitly) {
+                _errorMessage.value = msg
+                _liveVoiceState.value = LiveVoiceState.ERROR
+            }
+        }
+    }
+
+    fun startSession(config: LiveSessionRequestConfig, resetTranscripts: Boolean = false) {
+        val hasEndpoint = config.tokenEndpointUrl.isNotBlank()
+        val hasDirectKey = config.userGeminiApiKey.isNotBlank()
+        if (!hasEndpoint && !hasDirectKey) {
+            _errorMessage.value =
+                "Gemini Live isn't configured yet. Add your Ephemeral Token Endpoint or optional Gemini API key in Setup -> Gemini Live Voice & Translator."
+            _connectionDetail.value = "Auth required"
+            _liveVoiceState.value = LiveVoiceState.ERROR
+            return
+        }
+
+        if (resetTranscripts) {
+            _transcripts.value = emptyList()
+            _translatorDetection.value = TranslatorDetectionState()
+            activeInputEntryId = null
+            activeOutputEntryId = null
+        }
+
+        endedExplicitly = false
+        isPaused = false
+        reconnectAttempts = 0
+        attemptedModels.clear()
+        resumptionHandle = null
+        currentConfig = config
+        _sessionMode.value = config.mode
+        _errorMessage.value = null
+
+        val chosenModel = GeminiLiveProtocol.normalizeModelId(config.settings.geminiLiveModel)
+        _activeModel.value = chosenModel
+        _connectionDetail.value = "Connecting to $chosenModel..."
+        _liveVoiceState.value = LiveVoiceState.CONNECTING
+
+        connectWebSocketInternal(config = config, modelId = chosenModel, isReconnect = false)
+    }
+
+    fun updateSessionConfigAndRestart(config: LiveSessionRequestConfig) {
+        currentConfig = config
+        _sessionMode.value = config.mode
+        if (_liveVoiceState.value == LiveVoiceState.DISCONNECTED) {
+            return
+        }
+        resumptionHandle = null
+        startSession(config, resetTranscripts = false)
+    }
+
+    fun pauseSession(reason: String? = null) {
+        if (endedExplicitly || _liveVoiceState.value == LiveVoiceState.DISCONNECTED) return
+        isPaused = true
+        audioEngine.setMicPaused(true)
+        audioEngine.flushPlayback()
+        runCatching {
+            activeWebSocket?.send(GeminiLiveProtocol.buildAudioStreamEndFrame())
+        }
+        _connectionDetail.value = reason ?: "Microphone paused"
+        _liveVoiceState.value = LiveVoiceState.PAUSED
+    }
+
+    fun resumeSession() {
+        val cfg = currentConfig ?: return
+        if (endedExplicitly || activeWebSocket == null || !setupCompleted) {
+            startSession(cfg, resetTranscripts = false)
+            return
+        }
+        isPaused = false
+        audioEngine.setMicPaused(false)
+        _errorMessage.value = null
+        _connectionDetail.value = "Live · ${_activeModel.value}"
+        _liveVoiceState.value = LiveVoiceState.LISTENING
+    }
+
+    fun interruptResponse() {
+        audioEngine.flushPlayback()
+        consecutiveHighMicFrames = 0
+        if (!endedExplicitly && setupCompleted) {
+            _liveVoiceState.value = if (isPaused) LiveVoiceState.PAUSED else LiveVoiceState.LISTENING
+        }
+    }
+
+    fun updateAudioOutputMode(mode: LiveAudioOutputMode) {
+        audioEngine.updateOutputMode(mode)
+    }
+
+    fun endSession() {
+        endedExplicitly = true
+        isPaused = false
+        setupCompleted = false
+        reconnectJob?.cancel()
+        reconnectJob = null
+        connectJob?.cancel()
+        connectJob = null
+        sessionGen.incrementAndGet()
+        resumptionHandle = null
+
+        runCatching {
+            activeWebSocket?.send(GeminiLiveProtocol.buildAudioStreamEndFrame())
+            activeWebSocket?.close(1000, "Session ended")
+        }
+        activeWebSocket = null
+        audioEngine.stopAll()
+        _rmsLevel.value = 0f
+        _connectionDetail.value = null
+        _errorMessage.value = null
+        _liveVoiceState.value = LiveVoiceState.DISCONNECTED
+    }
+
+    suspend fun testTokenEndpoint(rawUrl: String): Result<String> = withContext(Dispatchers.IO) {
+        val normalized = normalizeTokenEndpointUrl(rawUrl)
+            ?: return@withContext Result.failure(IllegalArgumentException("Enter a valid https:// or http:// server URL."))
+        mintEphemeralToken(normalized, GeminiLiveProtocol.DEFAULT_LIVE_MODEL).map { minted ->
+            "Endpoint ready (model: ${minted.model})"
+        }
+    }
+
+    private fun connectWebSocketInternal(
+        config: LiveSessionRequestConfig,
+        modelId: String,
+        isReconnect: Boolean
+    ) {
+        connectJob?.cancel()
+        reconnectJob?.cancel()
+        val gen = sessionGen.incrementAndGet()
+        setupCompleted = false
+        attemptedModels += modelId
+
+        runCatching {
+            activeWebSocket?.close(1000, "Reconfiguring session")
+        }
+        activeWebSocket = null
+
+        connectJob = scope.launch {
+            if (!isReconnect) {
+                val audioResult = audioEngine.startDuplexAudio(
+                    outputMode = LiveAudioOutputMode.fromRaw(config.settings.voiceAudioOutputMode),
+                    playbackSpeed = config.settings.geminiLiveSpeed
+                )
+                if (audioResult.isFailure) {
+                    val err = audioResult.exceptionOrNull()?.localizedMessage
+                        ?: "Could not start full-duplex microphone & speaker stream."
+                    _errorMessage.value = err
+                    _liveVoiceState.value = LiveVoiceState.ERROR
+                    return@launch
+                }
+            }
+
+            val wsUrlResult = resolveWebSocketUrl(config, modelId)
+            if (wsUrlResult.isFailure) {
+                if (gen != sessionGen.get() || endedExplicitly) return@launch
+                val msg = wsUrlResult.exceptionOrNull()?.localizedMessage
+                    ?: "Failed to prepare Gemini Live connection."
+                _errorMessage.value = msg
+                _connectionDetail.value = "Connection failed"
+                _liveVoiceState.value = LiveVoiceState.ERROR
+                audioEngine.stopAll()
+                return@launch
+            }
+
+            val (wsUrl, resolvedModel) = wsUrlResult.getOrThrow()
+            _activeModel.value = resolvedModel
+
+            val request = Request.Builder().url(wsUrl).build()
+            val listener = createWebSocketListener(gen, config, resolvedModel)
+            activeWebSocket = httpClient.newWebSocket(request, listener)
+        }
+    }
+
+    private suspend fun resolveWebSocketUrl(
+        config: LiveSessionRequestConfig,
+        modelId: String
+    ): Result<Pair<String, String>> {
+        val endpoint = normalizeTokenEndpointUrl(config.tokenEndpointUrl)
+        if (endpoint != null) {
+            return mintEphemeralToken(endpoint, modelId).map { minted ->
+                val baseWs = minted.wsEndpoint.ifBlank { GeminiLiveProtocol.CONSTRAINED_WS_URL }
+                val sep = if (baseWs.contains("?")) "&" else "?"
+                "$baseWs${sep}access_token=${minted.token}" to minted.model
+            }
+        }
+        val key = config.userGeminiApiKey.trim()
+        if (key.isEmpty()) {
+            return Result.failure(IllegalStateException("Missing both Ephemeral Token Endpoint and Gemini API key."))
+        }
+        return Result.success(GeminiLiveProtocol.buildDirectWebSocketUrl(key) to modelId)
+    }
+
+    private data class MintedToken(
+        val token: String,
+        val wsEndpoint: String,
+        val model: String
+    )
+
+    private fun mintEphemeralToken(endpointUrl: String, modelId: String): Result<MintedToken> {
+        return runCatching {
+            val payload = buildJsonObject {
+                put("model", modelId)
+            }.toString()
+            val req = Request.Builder()
+                .url(endpointUrl)
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            httpClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val errMsg = runCatching {
+                        json.parseToJsonElement(bodyStr).jsonObject["error"]?.jsonPrimitive?.contentOrNull
+                    }.getOrNull() ?: "Token endpoint returned HTTP ${resp.code}."
+                    throw IllegalStateException(errMsg)
+                }
+                val root = json.parseToJsonElement(bodyStr).jsonObject
+                val token = root["token"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                if (token.isBlank()) {
+                    throw IllegalStateException("Token endpoint response did not contain a valid token.")
+                }
+                val ws = root["wsEndpoint"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val model = root["model"]?.jsonPrimitive?.contentOrNull ?: modelId
+                MintedToken(token = token, wsEndpoint = ws, model = model)
+            }
+        }
+    }
+
+    private fun createWebSocketListener(
+        gen: Long,
+        config: LiveSessionRequestConfig,
+        modelId: String
+    ): WebSocketListener = object : WebSocketListener() {
+
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (gen != sessionGen.get() || endedExplicitly) {
+                webSocket.close(1000, "Stale socket")
+                return
+            }
+
+            val instruction = buildInstructionForConfig(config)
+            val setupFrame = GeminiLiveProtocol.buildSetupFrame(
+                modelId = modelId,
+                voiceName = config.settings.geminiVoiceName,
+                systemInstruction = instruction,
+                enableDeviceTool = config.mode == VoiceSessionMode.COMPANION,
+                resumptionHandle = resumptionHandle
+            )
+            webSocket.send(setupFrame)
+        }
+
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            if (gen != sessionGen.get() || endedExplicitly) return
+            handleServerEvents(webSocket, config, modelId, GeminiLiveProtocol.parseServerMessage(text))
+        }
+
+        override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
+            if (gen != sessionGen.get() || endedExplicitly) return
+            handleServerEvents(webSocket, config, modelId, GeminiLiveProtocol.parseServerMessage(bytes.utf8()))
+        }
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(code, reason)
+            if (gen != sessionGen.get() || endedExplicitly) return
+            handleDisconnect(config, modelId, "Live session closed ($code): ${reason.ifBlank { "connection ended" }}")
+        }
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            if (gen != sessionGen.get() || endedExplicitly) return
+            val detail = response?.message?.takeIf { it.isNotBlank() }
+                ?: t.localizedMessage
+                ?: "WebSocket connection failed"
+            handleDisconnect(config, modelId, detail)
+        }
+    }
+
+    private fun handleServerEvents(
+        webSocket: WebSocket,
+        config: LiveSessionRequestConfig,
+        modelId: String,
+        events: List<LiveServerEvent>
+    ) {
+        for (event in events) {
+            when (event) {
+                is LiveServerEvent.SetupComplete -> {
+                    setupCompleted = true
+                    reconnectAttempts = 0
+                    _errorMessage.value = null
+                    _connectionDetail.value = "Live · $modelId"
+                    _liveVoiceState.value = if (isPaused) LiveVoiceState.PAUSED else LiveVoiceState.LISTENING
+                }
+
+                is LiveServerEvent.AudioChunk -> {
+                    if (isPaused || endedExplicitly) continue
+                    val pcmBytes = runCatching { Base64.decode(event.pcmBase64, Base64.DEFAULT) }.getOrNull()
+                    if (pcmBytes != null && pcmBytes.isNotEmpty()) {
+                        audioEngine.enqueuePlaybackPcm(pcmBytes)
+                    }
+                }
+
+                is LiveServerEvent.InputTranscript -> {
+                    if (isLikelySelfEcho(event.text, config.mode)) continue
+                    upsertTranscript(
+                        isUserInput = true,
+                        text = event.text,
+                        isFinished = event.isFinished,
+                        mode = config.mode,
+                        languageHint = event.languageCode
+                    )
+                    if (config.mode == VoiceSessionMode.LIVE_TRANSLATOR) {
+                        val myLang = SupportedLanguage.fromCode(config.settings.translatorMyLanguage)
+                        val otherLang = SupportedLanguage.fromCode(config.settings.translatorOtherLanguage)
+                        val inferred = LivePromptBuilder.inferDetectionFromTranscript(
+                            transcript = event.text,
+                            myLanguage = myLang,
+                            otherLanguage = otherLang,
+                            apiLanguageCode = event.languageCode
+                        )
+                        _translatorDetection.value = inferred
+                    }
+                    if (!isModelAudioPlaying && !isPaused) {
+                        _liveVoiceState.value = LiveVoiceState.THINKING
+                    }
+                }
+
+                is LiveServerEvent.OutputTranscript -> {
+                    lastOutputSnippet = event.text.trim()
+                    lastOutputTimestampMs = System.currentTimeMillis()
+                    upsertTranscript(
+                        isUserInput = false,
+                        text = event.text,
+                        isFinished = event.isFinished,
+                        mode = config.mode,
+                        languageHint = null
+                    )
+                }
+
+                is LiveServerEvent.TurnComplete -> {
+                    activeInputEntryId = null
+                    activeOutputEntryId = null
+                    if (!isModelAudioPlaying && !isPaused && !endedExplicitly) {
+                        _liveVoiceState.value = LiveVoiceState.LISTENING
+                    }
+                }
+
+                is LiveServerEvent.Interrupted -> {
+                    activeOutputEntryId = null
+                    audioEngine.flushPlayback()
+                    if (!isPaused && !endedExplicitly) {
+                        _liveVoiceState.value = LiveVoiceState.LISTENING
+                    }
+                }
+
+                is LiveServerEvent.ToolCallRequest -> {
+                    scope.launch {
+                        for (call in event.calls) {
+                            if (call.name == "trigger_nova_device_command") {
+                                val outcome = runCatching {
+                                    onExecuteDeviceCommand(call.commandArgument)
+                                }.getOrElse { err ->
+                                    "Could not execute command: ${err.localizedMessage ?: "unknown error"}"
+                                }
+                                appendSystemNotice(outcome)
+                                webSocket.send(
+                                    GeminiLiveProtocol.buildToolResponseFrame(
+                                        callId = call.id,
+                                        name = call.name,
+                                        resultMessage = outcome
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                is LiveServerEvent.SessionResumptionUpdate -> {
+                    if (event.resumable) {
+                        resumptionHandle = event.handle
+                    }
+                }
+
+                is LiveServerEvent.GoAway -> {
+                    _connectionDetail.value = "Refreshing live session..."
+                    scheduleReconnect(config, modelId, immediate = true)
+                }
+
+                is LiveServerEvent.ServerError -> {
+                    handleDisconnect(config, modelId, event.message)
+                }
+
+                is LiveServerEvent.Ignored -> Unit
+            }
+        }
+    }
+
+    private fun handleDisconnect(config: LiveSessionRequestConfig, failedModel: String, reason: String) {
+        if (endedExplicitly) return
+
+        // Try fallback model first when model ID is unavailable on current API account
+        if (GeminiLiveProtocol.shouldRetryWithFallbackModel(reason)) {
+            scope.launch {
+                if (discoveredLiveModels.isEmpty() && config.userGeminiApiKey.isNotBlank()) {
+                    discoveredLiveModels = fetchAvailableLiveModels(config.userGeminiApiKey)
+                }
+                val fallback = GeminiLiveProtocol.pickFallbackLiveModel(
+                    failedModel = failedModel,
+                    discoveredLiveModels = discoveredLiveModels
+                )
+                if (fallback != null && !attemptedModels.contains(fallback)) {
+                    _connectionDetail.value = "Switching to $fallback..."
+                    _liveVoiceState.value = LiveVoiceState.RECONNECTING
+                    connectWebSocketInternal(config, fallback, isReconnect = true)
+                    return@launch
+                }
+                audioEngine.stopAll()
+                _errorMessage.value = reason
+                _connectionDetail.value = "Model unavailable"
+                _liveVoiceState.value = LiveVoiceState.ERROR
+            }
+            return
+        }
+
+        // Bounded automatic reconnection for transient mobile network drops
+        if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+            scheduleReconnect(config, failedModel, immediate = false)
+        } else {
+            audioEngine.stopAll()
+            _errorMessage.value = "$reason Please check your network connection and tap Retry."
+            _connectionDetail.value = "Disconnected"
+            _liveVoiceState.value = LiveVoiceState.ERROR
+        }
+    }
+
+    private fun scheduleReconnect(
+        config: LiveSessionRequestConfig,
+        modelId: String,
+        immediate: Boolean
+    ) {
+        if (endedExplicitly) return
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            reconnectAttempts++
+            _liveVoiceState.value = LiveVoiceState.RECONNECTING
+            _connectionDetail.value = "Reconnecting ($reconnectAttempts/$MAX_RECONNECT_ATTEMPTS)..."
+            val delayMs = if (immediate) 250L else (800L * reconnectAttempts).coerceAtMost(2800L)
+            delay(delayMs)
+            if (!endedExplicitly) {
+                connectWebSocketInternal(config, modelId, isReconnect = true)
+            }
+        }
+    }
+
+    private fun fetchAvailableLiveModels(apiKey: String): List<String> {
+        return runCatching {
+            val req = Request.Builder()
+                .url("${GeminiLiveProtocol.MODELS_REST_URL}?key=${apiKey.trim()}&pageSize=100")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching emptyList()
+                val body = resp.body?.string().orEmpty()
+                GeminiLiveProtocol.rankDiscoveredLiveModels(body)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun buildInstructionForConfig(config: LiveSessionRequestConfig): String {
+        return when (config.mode) {
+            VoiceSessionMode.COMPANION -> LivePromptBuilder.buildCompanionInstruction(
+                preferredLanguage = SupportedLanguage.fromCode(config.settings.geminiPreferredLanguage),
+                memorySnapshot = config.memorySnapshot
+            )
+            VoiceSessionMode.LIVE_TRANSLATOR -> LivePromptBuilder.buildTranslatorInstruction(
+                myLanguage = SupportedLanguage.fromCode(config.settings.translatorMyLanguage),
+                otherLanguage = SupportedLanguage.fromCode(config.settings.translatorOtherLanguage),
+                autoDetect = config.settings.translatorAutoDetect
+            )
+        }
+    }
+
+    private fun isLikelySelfEcho(inputText: String, mode: VoiceSessionMode): Boolean {
+        if (mode != VoiceSessionMode.LIVE_TRANSLATOR) return false
+        val ageMs = System.currentTimeMillis() - lastOutputTimestampMs
+        if (ageMs > 1800L || lastOutputSnippet.length < 6) return false
+        val normalizedIn = inputText.lowercase().replace(Regex("[^a-z0-9\\s]"), "").trim()
+        val normalizedOut = lastOutputSnippet.lowercase().replace(Regex("[^a-z0-9\\s]"), "").trim()
+        return normalizedIn.length >= 6 &&
+            (normalizedOut.contains(normalizedIn) || normalizedIn.contains(normalizedOut))
+    }
+
+    private fun upsertTranscript(
+        isUserInput: Boolean,
+        text: String,
+        isFinished: Boolean,
+        mode: VoiceSessionMode,
+        languageHint: String?
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+
+        val speaker = when {
+            isUserInput -> VoiceTranscriptSpeaker.USER
+            mode == VoiceSessionMode.LIVE_TRANSLATOR -> VoiceTranscriptSpeaker.TRANSLATED
+            else -> VoiceTranscriptSpeaker.NOVA
+        }
+        val currentList = _transcripts.value.toMutableList()
+        val existingId = if (isUserInput) activeInputEntryId else activeOutputEntryId
+        val idx = existingId?.let { id -> currentList.indexOfFirst { it.id == id } } ?: -1
+
+        val det = if (mode == VoiceSessionMode.LIVE_TRANSLATOR) _translatorDetection.value else null
+
+        if (idx >= 0) {
+            val prev = currentList[idx]
+            val merged = if (clean.startsWith(prev.text, ignoreCase = true) || clean.length > prev.text.length + 2) {
+                clean
+            } else {
+                "${prev.text} $clean".trim()
+            }
+            currentList[idx] = prev.copy(
+                text = merged,
+                detectedLanguage = languageHint ?: det?.detectedSourceLanguage ?: prev.detectedLanguage,
+                targetLanguage = det?.activeTargetLanguage ?: prev.targetLanguage,
+                isFinal = isFinished
+            )
+        } else {
+            val newId = "${if (isUserInput) "in" else "out"}_${System.nanoTime()}"
+            if (isUserInput) {
+                activeInputEntryId = newId
+            } else {
+                activeOutputEntryId = newId
+            }
+            currentList += VoiceTranscriptEntry(
+                id = newId,
+                speaker = speaker,
+                text = clean,
+                detectedLanguage = languageHint ?: det?.detectedSourceLanguage,
+                targetLanguage = det?.activeTargetLanguage,
+                isFinal = isFinished
+            )
+        }
+
+        if (isFinished) {
+            if (isUserInput) activeInputEntryId = null else activeOutputEntryId = null
+        }
+
+        _transcripts.value = currentList.takeLast(MAX_TRANSCRIPT_ITEMS)
+    }
+
+    private fun appendSystemNotice(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val updated = (_transcripts.value + VoiceTranscriptEntry(
+            id = "sys_${System.nanoTime()}",
+            speaker = VoiceTranscriptSpeaker.SYSTEM,
+            text = clean,
+            isFinal = true
+        )).takeLast(MAX_TRANSCRIPT_ITEMS)
+        _transcripts.value = updated
+    }
+
+    companion object {
+        private const val MAX_RECONNECT_ATTEMPTS = 3
+        private const val MAX_TRANSCRIPT_ITEMS = 40
+
+        fun normalizeTokenEndpointUrl(raw: String?): String? {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) return null
+            if (!trimmed.startsWith("https://", ignoreCase = true) &&
+                !trimmed.startsWith("http://", ignoreCase = true)
+            ) {
+                return null
+            }
+            val clean = trimmed.trimEnd('/')
+            return if (clean.endsWith("/api/gemini-live/token", ignoreCase = true)) {
+                clean
+            } else {
+                "$clean/api/gemini-live/token"
+            }
+        }
+    }
+}

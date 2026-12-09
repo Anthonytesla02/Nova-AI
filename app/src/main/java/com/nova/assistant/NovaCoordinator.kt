@@ -53,6 +53,15 @@ import com.nova.assistant.domain.WorkflowSerializer
 import com.nova.assistant.domain.WorkflowStep
 import com.nova.assistant.util.NetworkMonitor
 import com.nova.assistant.util.PermissionHelper
+import com.nova.assistant.domain.LiveAudioOutputMode
+import com.nova.assistant.domain.LiveVoiceState
+import com.nova.assistant.domain.SupportedLanguage
+import com.nova.assistant.domain.TranslatorDetectionState
+import com.nova.assistant.domain.VoiceSessionMode
+import com.nova.assistant.domain.VoiceTranscriptEntry
+import com.nova.assistant.domain.VoiceTranscriptSpeaker
+import com.nova.assistant.voice.GeminiLiveVoiceProvider
+import com.nova.assistant.voice.LiveSessionRequestConfig
 import com.nova.assistant.voice.NovaSpeechRecognizer
 import com.nova.assistant.voice.NovaTextToSpeech
 import kotlinx.coroutines.CoroutineScope
@@ -86,6 +95,12 @@ class NovaCoordinator(
     val workflowEngine: WorkflowEngine
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    val liveVoiceProvider: GeminiLiveVoiceProvider by lazy {
+        GeminiLiveVoiceProvider(context) { cmd ->
+            executeVoiceRoutedCommand(cmd)
+        }
+    }
 
     private val conversationDao = database.conversationDao()
     private val messageDao = database.messageDao()
@@ -124,6 +139,12 @@ class NovaCoordinator(
     private val _maskedKeyPreview = MutableStateFlow(secureKeyStore.getMaskedEffectiveKeyPreview())
     val maskedKeyPreview: StateFlow<String> = _maskedKeyPreview.asStateFlow()
 
+    private val _hasGeminiKey = MutableStateFlow(secureKeyStore.hasGeminiApiKey())
+    val hasGeminiKey: StateFlow<Boolean> = _hasGeminiKey.asStateFlow()
+
+    private val _maskedGeminiKeyPreview = MutableStateFlow(secureKeyStore.getMaskedGeminiKeyPreview())
+    val maskedGeminiKeyPreview: StateFlow<String> = _maskedGeminiKeyPreview.asStateFlow()
+
     private val _availableGroqModels = MutableStateFlow<List<String>>(emptyList())
     val availableGroqModels: StateFlow<List<String>> = _availableGroqModels.asStateFlow()
 
@@ -133,17 +154,54 @@ class NovaCoordinator(
     private val _modelsFetchError = MutableStateFlow<String?>(null)
     val modelsFetchError: StateFlow<String?> = _modelsFetchError.asStateFlow()
 
+    private val _voiceModeOpen = MutableStateFlow(false)
+    val voiceModeOpen: StateFlow<Boolean> = _voiceModeOpen.asStateFlow()
+
+    private val _requestedVoiceTabJump = MutableStateFlow<Int?>(null)
+    val requestedVoiceTabJump: StateFlow<Int?> = _requestedVoiceTabJump.asStateFlow()
+
+    private var pendingStartLiveAfterMicGrant = false
+
     val settings: StateFlow<NovaSettings> = settingsRepository.settingsFlow.stateIn(
         scope = scope,
         started = SharingStarted.Eagerly,
         initialValue = NovaSettings()
     )
 
+    val hasGeminiAuthConfigured: StateFlow<Boolean> = combine(
+        _hasGeminiKey,
+        settings
+    ) { hasKey, s ->
+        hasKey || GeminiLiveVoiceProvider.normalizeTokenEndpointUrl(s.geminiTokenEndpointUrl) != null
+    }.stateIn(
+        scope = scope,
+        started = SharingStarted.Eagerly,
+        initialValue = secureKeyStore.hasGeminiApiKey()
+    )
+
+    val liveVoiceState: StateFlow<LiveVoiceState> = liveVoiceProvider.liveVoiceState
+    val voiceSessionMode: StateFlow<VoiceSessionMode> = liveVoiceProvider.sessionMode
+    val liveTranscripts: StateFlow<List<VoiceTranscriptEntry>> = liveVoiceProvider.transcripts
+    val translatorDetection: StateFlow<TranslatorDetectionState> = liveVoiceProvider.translatorDetection
+    val liveConnectionDetail: StateFlow<String?> = liveVoiceProvider.connectionDetail
+    val liveErrorMessage: StateFlow<String?> = liveVoiceProvider.errorMessage
+    val liveActiveModel: StateFlow<String> = liveVoiceProvider.activeModel
+
     val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
     val isListening: StateFlow<Boolean> = speechRecognizer.isListening
     val isSpeaking: StateFlow<Boolean> = textToSpeech.isSpeaking
     val partialTranscript: StateFlow<String> = speechRecognizer.partialText
-    val voiceRmsLevel: StateFlow<Float> = speechRecognizer.rmsLevel
+    val voiceRmsLevel: StateFlow<Float> = combine(
+        liveVoiceProvider.liveVoiceState,
+        liveVoiceProvider.rmsLevel,
+        speechRecognizer.rmsLevel
+    ) { liveState, liveRms, sttRms ->
+        if (liveState != LiveVoiceState.DISCONNECTED) liveRms else sttRms
+    }.stateIn(
+        scope = scope,
+        started = SharingStarted.Eagerly,
+        initialValue = 0f
+    )
     val offlineSpeechStatus: StateFlow<OfflineSpeechStatus> = speechRecognizer.offlineStatus
     val offlineTtsAvailable: StateFlow<Boolean> = textToSpeech.offlineVoiceAvailable
 
@@ -230,7 +288,7 @@ class NovaCoordinator(
     private val _overlayDragDelta = MutableStateFlow(Offset.Zero)
     val overlayDragDelta: StateFlow<Offset> = _overlayDragDelta.asStateFlow()
 
-    val avatarState: StateFlow<NovaAvatarState> = combine(
+    private val legacyAvatarState = combine(
         isListening,
         _isThinking,
         isSpeaking,
@@ -244,6 +302,22 @@ class NovaCoordinator(
             !error.isNullOrBlank() -> NovaAvatarState.ERROR
             !online -> NovaAvatarState.OFFLINE
             else -> NovaAvatarState.IDLE
+        }
+    }
+
+    val avatarState: StateFlow<NovaAvatarState> = combine(
+        liveVoiceProvider.liveVoiceState,
+        legacyAvatarState
+    ) { liveState, fallbackState ->
+        when (liveState) {
+            LiveVoiceState.DISCONNECTED -> fallbackState
+            LiveVoiceState.LISTENING -> NovaAvatarState.LISTENING
+            LiveVoiceState.CONNECTING,
+            LiveVoiceState.THINKING,
+            LiveVoiceState.RECONNECTING -> NovaAvatarState.THINKING
+            LiveVoiceState.SPEAKING -> NovaAvatarState.SPEAKING
+            LiveVoiceState.ERROR -> NovaAvatarState.ERROR
+            LiveVoiceState.PAUSED -> NovaAvatarState.IDLE
         }
     }.stateIn(
         scope = scope,
@@ -267,6 +341,8 @@ class NovaCoordinator(
         _hasApiKey.value = secureKeyStore.hasConfiguredKey()
         _isUsingCiKey.value = secureKeyStore.isUsingBuildConfigKey()
         _maskedKeyPreview.value = secureKeyStore.getMaskedEffectiveKeyPreview()
+        _hasGeminiKey.value = secureKeyStore.hasGeminiApiKey()
+        _maskedGeminiKeyPreview.value = secureKeyStore.getMaskedGeminiKeyPreview()
     }
 
     fun refreshGroqModels() {
@@ -405,6 +481,262 @@ class NovaCoordinator(
         secureKeyStore.clearGroqApiKey()
         syncKeyState()
         _modelsFetchError.value = null
+    }
+
+    fun saveGeminiApiKey(key: String) {
+        secureKeyStore.saveGeminiApiKey(key)
+        syncKeyState()
+    }
+
+    fun clearGeminiApiKey() {
+        secureKeyStore.clearGeminiApiKey()
+        syncKeyState()
+    }
+
+    suspend fun testGeminiTokenEndpoint(url: String): Result<String> {
+        return liveVoiceProvider.testTokenEndpoint(url)
+    }
+
+    // --- Real-Time Speech-to-Speech Voice Mode & Two-Way Live Translator ---
+
+    fun consumeRequestedTabJump() {
+        _requestedVoiceTabJump.value = null
+    }
+
+    fun onMicrophonePermissionResult(granted: Boolean) {
+        refreshPermissions()
+        if (!granted) {
+            pendingStartLiveAfterMicGrant = false
+            return
+        }
+        if (pendingStartLiveAfterMicGrant || _voiceModeOpen.value) {
+            pendingStartLiveAfterMicGrant = false
+            startOrResumeLiveVoice()
+        } else {
+            toggleVoiceInput()
+        }
+    }
+
+    fun openVoiceMode(mode: VoiceSessionMode = VoiceSessionMode.COMPANION) {
+        speechRecognizer.stopListening()
+        textToSpeech.stop()
+        _errorBanner.value = null
+        _voiceModeOpen.value = true
+
+        refreshPermissions()
+        val hasMic = _permissions.value.microphoneGranted
+        if (!hasMic) {
+            pendingStartLiveAfterMicGrant = true
+            return
+        }
+        startLiveSession(mode = mode, resetTranscripts = liveVoiceState.value == LiveVoiceState.DISCONNECTED)
+    }
+
+    fun closeVoiceMode() {
+        pendingStartLiveAfterMicGrant = false
+        endLiveVoice()
+        _voiceModeOpen.value = false
+    }
+
+    fun startOrResumeLiveVoice() {
+        refreshPermissions()
+        if (!_permissions.value.microphoneGranted) {
+            pendingStartLiveAfterMicGrant = true
+            return
+        }
+        if (liveVoiceState.value == LiveVoiceState.PAUSED) {
+            liveVoiceProvider.resumeSession()
+        } else {
+            startLiveSession(
+                mode = voiceSessionMode.value,
+                resetTranscripts = liveVoiceState.value == LiveVoiceState.DISCONNECTED
+            )
+        }
+    }
+
+    fun pauseLiveVoice() {
+        liveVoiceProvider.pauseSession()
+    }
+
+    fun resumeLiveVoice() {
+        liveVoiceProvider.resumeSession()
+    }
+
+    fun interruptLiveVoice() {
+        liveVoiceProvider.interruptResponse()
+    }
+
+    fun switchVoiceSessionMode(mode: VoiceSessionMode) {
+        if (voiceSessionMode.value == mode && liveVoiceState.value != LiveVoiceState.DISCONNECTED) return
+        startLiveSession(mode = mode, resetTranscripts = true)
+    }
+
+    fun updateTranslatorLanguages(myLanguage: SupportedLanguage, otherLanguage: SupportedLanguage) {
+        scope.launch {
+            settingsRepository.setTranslatorMyLanguage(myLanguage.code)
+            settingsRepository.setTranslatorOtherLanguage(otherLanguage.code)
+            if (liveVoiceState.value != LiveVoiceState.DISCONNECTED &&
+                voiceSessionMode.value == VoiceSessionMode.LIVE_TRANSLATOR
+            ) {
+                restartLiveWithLatestSettings()
+            }
+        }
+    }
+
+    fun swapTranslatorLanguages() {
+        scope.launch {
+            val s = settingsRepository.settingsFlow.first()
+            val curMy = SupportedLanguage.fromCode(s.translatorMyLanguage)
+            val curOther = SupportedLanguage.fromCode(s.translatorOtherLanguage)
+            val nextMy = if (curOther == SupportedLanguage.AUTO) SupportedLanguage.ENGLISH else curOther
+            val nextOther = if (curMy == SupportedLanguage.AUTO) SupportedLanguage.FRENCH else curMy
+            settingsRepository.setTranslatorMyLanguage(nextMy.code)
+            settingsRepository.setTranslatorOtherLanguage(nextOther.code)
+            if (liveVoiceState.value != LiveVoiceState.DISCONNECTED &&
+                voiceSessionMode.value == VoiceSessionMode.LIVE_TRANSLATOR
+            ) {
+                restartLiveWithLatestSettings()
+            }
+        }
+    }
+
+    fun toggleTranslatorAutoDetect(enabled: Boolean) {
+        scope.launch {
+            settingsRepository.setTranslatorAutoDetect(enabled)
+            if (liveVoiceState.value != LiveVoiceState.DISCONNECTED &&
+                voiceSessionMode.value == VoiceSessionMode.LIVE_TRANSLATOR
+            ) {
+                restartLiveWithLatestSettings()
+            }
+        }
+    }
+
+    fun setLiveAudioOutputMode(mode: LiveAudioOutputMode) {
+        scope.launch {
+            settingsRepository.setVoiceAudioOutputMode(mode.name)
+            liveVoiceProvider.updateAudioOutputMode(mode)
+        }
+    }
+
+    fun onHostAppBackgrounded() {
+        val state = liveVoiceState.value
+        if (state != LiveVoiceState.DISCONNECTED && state != LiveVoiceState.PAUSED) {
+            liveVoiceProvider.pauseSession("Paused automatically while Nova is in the background")
+        }
+    }
+
+    fun endLiveVoice() {
+        val snapshotTranscripts = liveTranscripts.value
+        val modeSnapshot = voiceSessionMode.value
+        liveVoiceProvider.endSession()
+
+        if (modeSnapshot == VoiceSessionMode.COMPANION && snapshotTranscripts.isNotEmpty()) {
+            scope.launch {
+                val convId = ensureActiveConversation()
+                val recap = snapshotTranscripts
+                    .filter { it.speaker != VoiceTranscriptSpeaker.SYSTEM && it.text.isNotBlank() }
+                    .takeLast(6)
+                    .joinToString("\n") { entry ->
+                        val prefix = if (entry.speaker == VoiceTranscriptSpeaker.USER) "You" else "Nova"
+                        "$prefix: ${entry.text}"
+                    }
+                if (recap.isNotBlank()) {
+                    recordAssistantReply(
+                        conversationId = convId,
+                        text = recap,
+                        isOffline = false,
+                        actionSummary = "Live Voice Session"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startLiveSession(mode: VoiceSessionMode, resetTranscripts: Boolean) {
+        speechRecognizer.stopListening()
+        textToSpeech.stop()
+        scope.launch {
+            val s = settingsRepository.settingsFlow.first()
+            val memorySnapshot = if (mode == VoiceSessionMode.COMPANION) {
+                buildMemoryPromptSnapshot()
+            } else {
+                null
+            }
+            liveVoiceProvider.startSession(
+                config = LiveSessionRequestConfig(
+                    mode = mode,
+                    settings = s,
+                    memorySnapshot = memorySnapshot,
+                    tokenEndpointUrl = s.geminiTokenEndpointUrl,
+                    userGeminiApiKey = secureKeyStore.getUserGeminiApiKey()
+                ),
+                resetTranscripts = resetTranscripts
+            )
+        }
+    }
+
+    private suspend fun restartLiveWithLatestSettings() {
+        val s = settingsRepository.settingsFlow.first()
+        val mode = voiceSessionMode.value
+        val memorySnapshot = if (mode == VoiceSessionMode.COMPANION) buildMemoryPromptSnapshot() else null
+        liveVoiceProvider.updateSessionConfigAndRestart(
+            LiveSessionRequestConfig(
+                mode = mode,
+                settings = s,
+                memorySnapshot = memorySnapshot,
+                tokenEndpointUrl = s.geminiTokenEndpointUrl,
+                userGeminiApiKey = secureKeyStore.getUserGeminiApiKey()
+            )
+        )
+    }
+
+    private suspend fun executeVoiceRoutedCommand(rawCommand: String): String {
+        val command = rawCommand.trim()
+        if (command.isEmpty()) return "No command was provided."
+        val lower = command.lowercase()
+
+        if (lower.contains("saved skill") || lower.contains("open skills") || lower.contains("my skills")) {
+            _requestedVoiceTabJump.value = 1
+            liveVoiceProvider.pauseSession("Opened your Saved Skills")
+            _voiceModeOpen.value = false
+            return "Opened your Saved Skills screen in Nova."
+        }
+        if (lower.contains("open setup") || lower.contains("open settings inside nova")) {
+            _requestedVoiceTabJump.value = 4
+            liveVoiceProvider.pauseSession("Opened Nova Setup")
+            _voiceModeOpen.value = false
+            return "Opened Nova Setup."
+        }
+        if (lower.contains("open memory") || lower.contains("show my memories")) {
+            _requestedVoiceTabJump.value = 2
+            liveVoiceProvider.pauseSession("Opened Memory")
+            _voiceModeOpen.value = false
+            return "Opened your Memory screen in Nova."
+        }
+
+        val savedSkills = skillDao.getAllSkillsSnapshot()
+        val skillMatch = SkillMatcher.findBestMatch(command, savedSkills)
+        if (skillMatch != null && (SkillMatcher.hasRunSkillIntent(command) || skillMatch.score >= 82)) {
+            launchSkillWorkflow(skillMatch.skill, skillMatch.extractedParameters)
+            return "Started saved skill ${skillMatch.skill.name}. If it needs parameters or confirmation, check the prompt on screen."
+        }
+
+        val routed = OfflineCommandRouter.route(command)
+        val plan = routed?.automationPlan
+        if (plan != null) {
+            val convId = ensureActiveConversation()
+            val s = settingsRepository.settingsFlow.first()
+            handleAutomationPlan(convId, command, plan, s)
+            return if (plan.requiresConfirmation) {
+                plan.confirmationPrompt ?: "Confirmation required on screen before running ${plan.summary}."
+            } else {
+                "Executed: ${plan.summary}."
+            }
+        }
+
+        // Fall back to regular screen/task planner path safely
+        submitUserMessage(command)
+        return "Sent \"$command\" to Nova's task planner."
     }
 
     fun clearTaskHistory() {

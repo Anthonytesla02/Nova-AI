@@ -46,6 +46,7 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
@@ -291,6 +292,14 @@ class NovaOverlayService : Service() {
                             startActivity(openIntent)
                             setExpanded(false)
                         },
+                        onLaunchLiveVoice = {
+                            val openIntent = Intent(this@NovaOverlayService, MainActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                putExtra(MainActivity.EXTRA_OPEN_VOICE_MODE, true)
+                            }
+                            startActivity(openIntent)
+                            setExpanded(false)
+                        },
                         onDrag = { dx, dy ->
                             moveWindowBy(dx, dy)
                         }
@@ -459,6 +468,7 @@ private fun NovaOverlayContent(
     onMinimize: () -> Unit,
     onCloseOverlay: () -> Unit,
     onOpenFullApp: () -> Unit,
+    onLaunchLiveVoice: () -> Unit,
     onDrag: (Float, Float) -> Unit
 ) {
     val avatarState by coordinator.avatarState.collectAsState()
@@ -588,6 +598,14 @@ private fun NovaOverlayContent(
                             modifier = Modifier.size(18.dp)
                         )
                     }
+                }
+                IconButton(onClick = onLaunchLiveVoice, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = Icons.Default.GraphicEq,
+                        contentDescription = "Launch Live Voice Mode",
+                        tint = NovaCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
                 IconButton(onClick = onOpenFullApp, modifier = Modifier.size(32.dp)) {
                     Icon(

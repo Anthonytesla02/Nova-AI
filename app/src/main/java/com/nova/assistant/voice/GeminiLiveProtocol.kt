@@ -1,0 +1,338 @@
+package com.nova.assistant.voice
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+
+data class LiveToolCall(
+    val id: String,
+    val name: String,
+    val commandArgument: String
+)
+
+sealed class LiveServerEvent {
+    data object SetupComplete : LiveServerEvent()
+    data class AudioChunk(val pcmBase64: String, val mimeType: String?) : LiveServerEvent()
+    data class InputTranscript(val text: String, val languageCode: String?, val isFinished: Boolean) : LiveServerEvent()
+    data class OutputTranscript(val text: String, val isFinished: Boolean) : LiveServerEvent()
+    data object TurnComplete : LiveServerEvent()
+    data object Interrupted : LiveServerEvent()
+    data class ToolCallRequest(val calls: List<LiveToolCall>) : LiveServerEvent()
+    data class SessionResumptionUpdate(val handle: String, val resumable: Boolean) : LiveServerEvent()
+    data class GoAway(val timeLeft: String?) : LiveServerEvent()
+    data class ServerError(val message: String) : LiveServerEvent()
+    data object Ignored : LiveServerEvent()
+}
+
+object GeminiLiveProtocol {
+
+    const val INPUT_SAMPLE_RATE = 16_000
+    const val OUTPUT_SAMPLE_RATE = 24_000
+    const val DEFAULT_LIVE_MODEL = "gemini-3.8-live"
+    const val FALLBACK_LIVE_MODEL = "gemini-4-live"
+    const val DEDICATED_TRANSLATE_MODEL = "gemini-4-live-translate"
+
+    const val STANDARD_WS_URL =
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    const val CONSTRAINED_WS_URL =
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained"
+    const val MODELS_REST_URL =
+        "https://generativelanguage.googleapis.com/v1beta/models"
+
+    private val parserJson = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+    fun normalizeModelId(raw: String?): String {
+        val clean = raw?.trim().orEmpty()
+        if (clean.isEmpty()) return DEFAULT_LIVE_MODEL
+        return if (clean.startsWith("models/")) clean.removePrefix("models/") else clean
+    }
+
+    fun shouldRetryWithFallbackModel(errorReason: String?): Boolean {
+        val lower = errorReason?.lowercase().orEmpty()
+        return lower.contains("not found") ||
+            lower.contains("not supported for bidigeneratecontent") ||
+            lower.contains("unsupported model") ||
+            lower.contains("invalid model") ||
+            lower.contains("model") && lower.contains("404") ||
+            lower.contains("1008")
+    }
+
+    fun pickFallbackLiveModel(
+        failedModel: String,
+        discoveredLiveModels: List<String> = emptyList()
+    ): String? {
+        val cleanFailed = normalizeModelId(failedModel)
+        val candidates = buildList {
+            addAll(discoveredLiveModels.map { normalizeModelId(it) })
+            add(FALLBACK_LIVE_MODEL)
+            add(DEFAULT_LIVE_MODEL)
+        }.distinct().filterNot { it.equals(cleanFailed, ignoreCase = true) }
+        return candidates.firstOrNull()
+    }
+
+    fun buildDirectWebSocketUrl(apiKey: String): String {
+        return "$STANDARD_WS_URL?key=${apiKey.trim()}"
+    }
+
+    fun buildConstrainedWebSocketUrl(ephemeralToken: String): String {
+        return "$CONSTRAINED_WS_URL?access_token=${ephemeralToken.trim()}"
+    }
+
+    fun buildSetupFrame(
+        modelId: String,
+        voiceName: String,
+        systemInstruction: String,
+        enableDeviceTool: Boolean,
+        resumptionHandle: String? = null
+    ): String {
+        val cleanModel = normalizeModelId(modelId)
+        val isDedicatedTranslateModel = cleanModel.contains("translate", ignoreCase = true)
+
+        val root = buildJsonObject {
+            putJsonObject("setup") {
+                put("model", "models/$cleanModel")
+                putJsonObject("generationConfig") {
+                    putJsonArray("responseModalities") {
+                        add(JsonPrimitive("AUDIO"))
+                    }
+                    putJsonObject("speechConfig") {
+                        putJsonObject("voiceConfig") {
+                            putJsonObject("prebuiltVoiceConfig") {
+                                put("voiceName", voiceName.ifBlank { "Zephyr" })
+                            }
+                        }
+                    }
+                }
+                if (systemInstruction.isNotBlank() && !isDedicatedTranslateModel) {
+                    putJsonObject("systemInstruction") {
+                        putJsonArray("parts") {
+                            add(buildJsonObject { put("text", systemInstruction) })
+                        }
+                    }
+                }
+                putJsonObject("inputAudioTranscription") {}
+                putJsonObject("outputAudioTranscription") {}
+                putJsonObject("sessionResumption") {
+                    if (!resumptionHandle.isNullOrBlank()) {
+                        put("handle", resumptionHandle)
+                    }
+                }
+                putJsonObject("realtimeInputConfig") {
+                    putJsonObject("automaticActivityDetection") {
+                        put("disabled", false)
+                        put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                        put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
+                        put("prefixPaddingMs", 120)
+                        put("silenceDurationMs", 550)
+                    }
+                    put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
+                }
+
+                if (enableDeviceTool && !isDedicatedTranslateModel) {
+                    putJsonArray("tools") {
+                        add(buildJsonObject {
+                            putJsonArray("functionDeclarations") {
+                                add(buildJsonObject {
+                                    put("name", "trigger_nova_device_command")
+                                    put(
+                                        "description",
+                                        "Routes a user request to Nova's Android device controller (e.g., opening an app, reading the screen, opening saved skills, scrolling, or running a saved workflow) subject to Android permissions and confirmation prompts."
+                                    )
+                                    put("behavior", "NON_BLOCKING")
+                                    putJsonObject("parameters") {
+                                        put("type", "OBJECT")
+                                        putJsonObject("properties") {
+                                            putJsonObject("command") {
+                                                put("type", "STRING")
+                                                put("description", "Clear natural-language Android command or skill request from the user.")
+                                            }
+                                        }
+                                        putJsonArray("required") {
+                                            add(JsonPrimitive("command"))
+                                        }
+                                    }
+                                })
+                            }
+                        })
+                    }
+                }
+            }
+        }
+        return root.toString()
+    }
+
+    fun buildRealtimeAudioFrame(base64Pcm16k: String): String {
+        return buildJsonObject {
+            putJsonObject("realtimeInput") {
+                putJsonObject("audio") {
+                    put("mimeType", "audio/pcm;rate=$INPUT_SAMPLE_RATE")
+                    put("data", base64Pcm16k)
+                }
+            }
+        }.toString()
+    }
+
+    fun buildAudioStreamEndFrame(): String {
+        return buildJsonObject {
+            putJsonObject("realtimeInput") {
+                put("audioStreamEnd", true)
+            }
+        }.toString()
+    }
+
+    fun buildToolResponseFrame(callId: String, name: String, resultMessage: String): String {
+        return buildJsonObject {
+            putJsonObject("toolResponse") {
+                putJsonArray("functionResponses") {
+                    add(buildJsonObject {
+                        put("id", callId)
+                        put("name", name)
+                        putJsonObject("response") {
+                            put("result", resultMessage)
+                        }
+                    })
+                }
+            }
+        }.toString()
+    }
+
+    fun parseServerMessage(rawJson: String): List<LiveServerEvent> {
+        val obj = runCatching {
+            parserJson.parseToJsonElement(rawJson).jsonObject
+        }.getOrNull() ?: return emptyList()
+
+        val events = mutableListOf<LiveServerEvent>()
+
+        obj["error"]?.let { errEl ->
+            val errObj = runCatching { errEl.jsonObject }.getOrNull()
+            val msg = errObj?.get("message")?.jsonPrimitive?.contentOrNull
+                ?: errEl.toString()
+            events += LiveServerEvent.ServerError(msg)
+            return events
+        }
+
+        if (obj.containsKey("setupComplete")) {
+            events += LiveServerEvent.SetupComplete
+        }
+
+        obj["sessionResumptionUpdate"]?.let { resEl ->
+            val resObj = runCatching { resEl.jsonObject }.getOrNull()
+            val handle = resObj?.get("newHandle")?.jsonPrimitive?.contentOrNull
+            val resumable = resObj?.get("resumable")?.jsonPrimitive?.booleanOrNull ?: true
+            if (!handle.isNullOrBlank()) {
+                events += LiveServerEvent.SessionResumptionUpdate(handle, resumable)
+            }
+        }
+
+        obj["goAway"]?.let { goEl ->
+            val timeLeft = runCatching {
+                goEl.jsonObject["timeLeft"]?.jsonPrimitive?.contentOrNull
+            }.getOrNull()
+            events += LiveServerEvent.GoAway(timeLeft)
+        }
+
+        obj["toolCall"]?.let { tcEl ->
+            val calls = runCatching { tcEl.jsonObject["functionCalls"]?.jsonArray }.getOrNull()
+            if (calls != null && calls.isNotEmpty()) {
+                val mapped = calls.mapNotNull { callEl ->
+                    val callObj = runCatching { callEl.jsonObject }.getOrNull() ?: return@mapNotNull null
+                    val id = callObj["id"]?.jsonPrimitive?.contentOrNull ?: ""
+                    val name = callObj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                    val argsObj = runCatching { callObj["args"]?.jsonObject }.getOrNull()
+                    val cmd = argsObj?.get("command")?.jsonPrimitive?.contentOrNull.orEmpty()
+                    LiveToolCall(id = id, name = name, commandArgument = cmd)
+                }
+                if (mapped.isNotEmpty()) {
+                    events += LiveServerEvent.ToolCallRequest(mapped)
+                }
+            }
+        }
+
+        obj["serverContent"]?.let { scEl ->
+            val sc = runCatching { scEl.jsonObject }.getOrNull() ?: return@let
+
+            if (sc["interrupted"]?.jsonPrimitive?.booleanOrNull == true) {
+                events += LiveServerEvent.Interrupted
+            }
+
+            sc["inputTranscription"]?.let { inTrEl ->
+                val inObj = runCatching { inTrEl.jsonObject }.getOrNull()
+                val text = inObj?.get("text")?.jsonPrimitive?.contentOrNull
+                val lang = inObj?.get("languageCode")?.jsonPrimitive?.contentOrNull
+                val finished = inObj?.get("finished")?.jsonPrimitive?.booleanOrNull ?: true
+                if (!text.isNullOrBlank()) {
+                    events += LiveServerEvent.InputTranscript(text = text, languageCode = lang, isFinished = finished)
+                }
+            }
+
+            sc["outputTranscription"]?.let { outTrEl ->
+                val outObj = runCatching { outTrEl.jsonObject }.getOrNull()
+                val text = outObj?.get("text")?.jsonPrimitive?.contentOrNull
+                val finished = outObj?.get("finished")?.jsonPrimitive?.booleanOrNull ?: true
+                if (!text.isNullOrBlank()) {
+                    events += LiveServerEvent.OutputTranscript(text = text, isFinished = finished)
+                }
+            }
+
+            val parts = runCatching { sc["modelTurn"]?.jsonObject?.get("parts")?.jsonArray }.getOrNull()
+            parts?.forEach { partEl ->
+                val partObj = runCatching { partEl.jsonObject }.getOrNull() ?: return@forEach
+                val inlineObj = runCatching { partObj["inlineData"]?.jsonObject }.getOrNull()
+                if (inlineObj != null) {
+                    val mime = inlineObj["mimeType"]?.jsonPrimitive?.contentOrNull
+                    val data = inlineObj["data"]?.jsonPrimitive?.contentOrNull
+                    if (!data.isNullOrBlank()) {
+                        events += LiveServerEvent.AudioChunk(pcmBase64 = data, mimeType = mime)
+                    }
+                }
+            }
+
+            if (sc["turnComplete"]?.jsonPrimitive?.booleanOrNull == true) {
+                events += LiveServerEvent.TurnComplete
+            }
+        }
+
+        if (events.isEmpty()) {
+            events += LiveServerEvent.Ignored
+        }
+        return events
+    }
+
+    fun rankDiscoveredLiveModels(modelsResponseJson: String): List<String> {
+        val root = runCatching { parserJson.parseToJsonElement(modelsResponseJson).jsonObject }.getOrNull()
+            ?: return emptyList()
+        val arr: JsonArray = root["models"]?.let { runCatching { it.jsonArray }.getOrNull() } ?: return emptyList()
+
+        val supported = arr.mapNotNull { item ->
+            val obj: JsonObject = runCatching { item.jsonObject }.getOrNull() ?: return@mapNotNull null
+            val name = obj["name"]?.jsonPrimitive?.contentOrNull?.removePrefix("models/") ?: return@mapNotNull null
+            val methods = runCatching {
+                obj["supportedGenerationMethods"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
+            }.getOrDefault(emptyList())
+            val supportsBidi = methods.any { it.contains("bidi", ignoreCase = true) } ||
+                name.contains("live", ignoreCase = true) ||
+                name.contains("native-audio", ignoreCase = true)
+            if (supportsBidi && !name.contains("translate", ignoreCase = true)) name else null
+        }
+
+        val priority = listOf(FALLBACK_LIVE_MODEL, DEFAULT_LIVE_MODEL)
+        return supported.sortedBy { id ->
+            val pIdx = priority.indexOfFirst { it.equals(id, ignoreCase = true) }
+            if (pIdx >= 0) pIdx else 100
+        }
+    }
+}

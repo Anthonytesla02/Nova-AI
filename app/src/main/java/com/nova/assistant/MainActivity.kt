@@ -1,6 +1,7 @@
 package com.nova.assistant
 
 import android.Manifest
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -10,8 +11,11 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -41,6 +45,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.nova.assistant.domain.DemonstrationRecordingState
+import com.nova.assistant.domain.VoiceSessionMode
 import com.nova.assistant.ui.components.ExternalActionApprovalDialog
 import com.nova.assistant.ui.components.NovaSplashScreen
 import com.nova.assistant.ui.components.SkillConfirmationDialog
@@ -51,6 +56,7 @@ import com.nova.assistant.ui.screens.HistoryScreen
 import com.nova.assistant.ui.screens.MemoryScreen
 import com.nova.assistant.ui.screens.SettingsAndPermissionsScreen
 import com.nova.assistant.ui.screens.SkillsScreen
+import com.nova.assistant.ui.screens.VoiceModeScreen
 import com.nova.assistant.ui.theme.NovaCyan
 import com.nova.assistant.ui.theme.NovaObsidian
 import com.nova.assistant.ui.theme.NovaSurface
@@ -65,6 +71,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val coordinator = (application as NovaApplication).coordinator
+        handleVoiceIntent(intent, coordinator)
 
         setContent {
             NovaTheme {
@@ -84,6 +91,31 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val coordinator = (application as NovaApplication).coordinator
+        handleVoiceIntent(intent, coordinator)
+    }
+
+    private fun handleVoiceIntent(intent: Intent?, coordinator: NovaCoordinator) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_VOICE_MODE, false) == true) {
+            val modeName = intent.getStringExtra(EXTRA_VOICE_SESSION_MODE)
+            val mode = if (modeName == VoiceSessionMode.LIVE_TRANSLATOR.name) {
+                VoiceSessionMode.LIVE_TRANSLATOR
+            } else {
+                VoiceSessionMode.COMPANION
+            }
+            coordinator.openVoiceMode(mode)
+            intent.removeExtra(EXTRA_OPEN_VOICE_MODE)
+        }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_VOICE_MODE = "nova_extra_open_voice_mode"
+        const val EXTRA_VOICE_SESSION_MODE = "nova_extra_voice_session_mode"
+    }
 }
 
 @Composable
@@ -96,6 +128,8 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
     val pendingSkillConfirmation by coordinator.pendingSkillConfirmation.collectAsState()
     val userAssistancePrompt by coordinator.userAssistancePrompt.collectAsState()
     val pendingExternalAction by coordinator.pendingExternalAction.collectAsState()
+    val voiceModeOpen by coordinator.voiceModeOpen.collectAsState()
+    val requestedTabJump by coordinator.requestedVoiceTabJump.collectAsState()
 
     // Automatically bring user to the Skills review dialog if they stopped Demonstration Mode from the floating overlay
     LaunchedEffect(demoState) {
@@ -104,10 +138,20 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
         }
     }
 
+    LaunchedEffect(requestedTabJump) {
+        val target = requestedTabJump
+        if (target != null) {
+            selectedTab = target
+            coordinator.consumeRequestedTabJump()
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                coordinator.refreshPermissions()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> coordinator.refreshPermissions()
+                Lifecycle.Event.ON_STOP -> coordinator.onHostAppBackgrounded()
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -119,10 +163,7 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        coordinator.refreshPermissions()
-        if (granted) {
-            coordinator.toggleVoiceInput()
-        }
+        coordinator.onMicrophonePermissionResult(granted)
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -253,6 +294,22 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
                     .padding(innerPadding)
             )
         }
+    }
+
+    AnimatedVisibility(
+        visible = voiceModeOpen,
+        enter = fadeIn(animationSpec = tween(240)) + slideInVertically(initialOffsetY = { it / 5 }),
+        exit = fadeOut(animationSpec = tween(200)) + slideOutVertically(targetOffsetY = { it / 5 })
+    ) {
+        VoiceModeScreen(
+            coordinator = coordinator,
+            onRequestMicrophone = requestMic,
+            onOpenSetup = {
+                coordinator.closeVoiceMode()
+                selectedTab = 4
+            },
+            onClose = { coordinator.closeVoiceMode() }
+        )
     }
 
     pendingSkillParams?.let { prompt ->

@@ -30,9 +30,11 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
@@ -69,6 +71,7 @@ import com.nova.assistant.data.local.MessageEntity
 import com.nova.assistant.domain.DemonstrationRecordingState
 import com.nova.assistant.domain.MessageRole
 import com.nova.assistant.domain.NovaAvatarState
+import com.nova.assistant.domain.VoiceSessionMode
 import com.nova.assistant.overlay.NovaOverlayService
 import com.nova.assistant.ui.components.DemonstrationRecordingBar
 import com.nova.assistant.ui.components.LiveWorkflowControlBar
@@ -205,6 +208,16 @@ fun AssistantScreen(
                             tint = NovaCoral
                         )
                     }
+                }
+
+                IconButton(
+                    onClick = { coordinator.openVoiceMode(VoiceSessionMode.LIVE_TRANSLATOR) }
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Translate,
+                        contentDescription = "Open Live Translator",
+                        tint = NovaCyan
+                    )
                 }
 
                 IconButton(
@@ -475,7 +488,12 @@ fun AssistantScreen(
                     IconButton(
                         onClick = {
                             if (!permissions.microphoneGranted) {
+                                if (isOnline) {
+                                    coordinator.openVoiceMode(VoiceSessionMode.COMPANION)
+                                }
                                 onRequestMicrophone()
+                            } else if (isOnline && !isListening) {
+                                coordinator.openVoiceMode(VoiceSessionMode.COMPANION)
                             } else {
                                 coordinator.toggleVoiceInput()
                             }
@@ -483,11 +501,25 @@ fun AssistantScreen(
                         modifier = Modifier
                             .size(48.dp)
                             .clip(CircleShape)
-                            .background(if (isListening) NovaEmerald else NovaSurfaceElevated)
+                            .background(
+                                when {
+                                    isListening -> NovaEmerald
+                                    isOnline -> NovaCyan.copy(alpha = 0.16f)
+                                    else -> NovaSurfaceElevated
+                                }
+                            )
                     ) {
                         Icon(
-                            imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
-                            contentDescription = if (isListening) "Stop listening" else "Tap to talk",
+                            imageVector = when {
+                                isListening -> Icons.Default.Stop
+                                isOnline -> Icons.Default.GraphicEq
+                                else -> Icons.Default.Mic
+                            },
+                            contentDescription = when {
+                                isListening -> "Stop listening"
+                                isOnline -> "Start live voice conversation"
+                                else -> "Tap for offline voice input"
+                            },
                             tint = if (isListening) Color(0xFF04101A) else NovaCyan
                         )
                     }

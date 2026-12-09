@@ -1,0 +1,118 @@
+package com.nova.assistant
+
+import com.nova.assistant.voice.GeminiLiveProtocol
+import com.nova.assistant.voice.LiveServerEvent
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class GeminiLiveProtocolTest {
+
+    @Test
+    fun buildsSetupFrameWithExpectedAudioAndResumptionFields() {
+        val frame = GeminiLiveProtocol.buildSetupFrame(
+            modelId = "gemini-3.8-live",
+            voiceName = "Zephyr",
+            systemInstruction = "Be warm and concise.",
+            enableDeviceTool = true,
+            resumptionHandle = "resume_abc_123"
+        )
+
+        assertTrue(frame.contains("\"model\":\"models/gemini-3.8-live\""))
+        assertTrue(frame.contains("\"responseModalities\":[\"AUDIO\"]"))
+        assertTrue(frame.contains("\"voiceName\":\"Zephyr\""))
+        assertTrue(frame.contains("\"inputAudioTranscription\":{}"))
+        assertTrue(frame.contains("\"outputAudioTranscription\":{}"))
+        assertTrue(frame.contains("\"handle\":\"resume_abc_123\""))
+        assertTrue(frame.contains("\"activityHandling\":\"START_OF_ACTIVITY_INTERRUPTS\""))
+        assertTrue(frame.contains("trigger_nova_device_command"))
+    }
+
+    @Test
+    fun omitsSystemInstructionAndToolsForDedicatedTranslateModel() {
+        val frame = GeminiLiveProtocol.buildSetupFrame(
+            modelId = "gemini-4-live-translate",
+            voiceName = "Kore",
+            systemInstruction = "Should be omitted",
+            enableDeviceTool = true
+        )
+
+        assertFalse(frame.contains("systemInstruction"))
+        assertFalse(frame.contains("trigger_nova_device_command"))
+    }
+
+    @Test
+    fun parsesSetupAudioTranscriptsInterruptsResumptionAndToolCalls() {
+        assertTrue(
+            GeminiLiveProtocol.parseServerMessage("""{"setupComplete":{}}""")
+                .any { it is LiveServerEvent.SetupComplete }
+        )
+
+        val audioEvents = GeminiLiveProtocol.parseServerMessage(
+            """
+            {
+              "serverContent": {
+                "modelTurn": {
+                  "parts": [
+                    { "inlineData": { "mimeType": "audio/pcm;rate=24000", "data": "AAECAw==" } }
+                  ]
+                },
+                "outputTranscription": { "text": "Hey there!", "finished": false }
+              }
+            }
+            """.trimIndent()
+        )
+        val audio = audioEvents.filterIsInstance<LiveServerEvent.AudioChunk>().first()
+        assertEquals("AAECAw==", audio.pcmBase64)
+        val outTr = audioEvents.filterIsInstance<LiveServerEvent.OutputTranscript>().first()
+        assertEquals("Hey there!", outTr.text)
+        assertFalse(outTr.isFinished)
+
+        val interruptEvents = GeminiLiveProtocol.parseServerMessage(
+            """{"serverContent":{"interrupted":true}}"""
+        )
+        assertTrue(interruptEvents.any { it is LiveServerEvent.Interrupted })
+
+        val resumptionEvents = GeminiLiveProtocol.parseServerMessage(
+            """{"sessionResumptionUpdate":{"newHandle":"tok_999","resumable":true}}"""
+        )
+        val upd = resumptionEvents.filterIsInstance<LiveServerEvent.SessionResumptionUpdate>().first()
+        assertEquals("tok_999", upd.handle)
+        assertTrue(upd.resumable)
+
+        val toolEvents = GeminiLiveProtocol.parseServerMessage(
+            """
+            {
+              "toolCall": {
+                "functionCalls": [
+                  { "id": "call-7", "name": "trigger_nova_device_command", "args": { "command": "open my saved skills" } }
+                ]
+              }
+            }
+            """.trimIndent()
+        )
+        val callReq = toolEvents.filterIsInstance<LiveServerEvent.ToolCallRequest>().first()
+        assertEquals("call-7", callReq.calls.first().id)
+        assertEquals("open my saved skills", callReq.calls.first().commandArgument)
+    }
+
+    @Test
+    fun selectsFallbackModelCleanlyWhenDefaultModelUnavailable() {
+        assertTrue(GeminiLiveProtocol.shouldRetryWithFallbackModel("Model models/gemini-3.8-live is not found (404)"))
+        assertEquals(
+            "gemini-4-live",
+            GeminiLiveProtocol.pickFallbackLiveModel(
+                failedModel = "gemini-3.8-live",
+                discoveredLiveModels = emptyList()
+            )
+        )
+        assertNull(
+            GeminiLiveProtocol.pickFallbackLiveModel(
+                failedModel = "gemini-4-live",
+                discoveredLiveModels = listOf("gemini-4-live")
+            )
+        )
+    }
+}
