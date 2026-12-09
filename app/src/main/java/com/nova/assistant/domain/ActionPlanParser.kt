@@ -55,50 +55,89 @@ object ActionPlanParser {
         options = setOf(RegexOption.IGNORE_CASE)
     )
 
+    private val planBlockRegex = Regex(
+        pattern = "<nova_plan>\\s*([\\s\\S]*?)\\s*</nova_plan>",
+        options = setOf(RegexOption.IGNORE_CASE)
+    )
+
     fun parse(rawModelOutput: String, originalInstruction: String = ""): ParsedAssistantReply {
-        val match = actionBlockRegex.find(rawModelOutput)
-        val cleanText = rawModelOutput
-            .replace(actionBlockRegex, "")
-            .trim()
+        val (withoutMemories, memorySignals) = MemoryContextBuilder.extractMemorySignals(rawModelOutput)
 
-        if (match == null) {
-            return ParsedAssistantReply(
-                spokenAndDisplayText = cleanText.ifBlank { "I'm ready whenever you are." },
-                automationPlan = null
-            )
-        }
+        val planMatch = planBlockRegex.find(withoutMemories)
+        val withoutPlan = withoutMemories.replace(planBlockRegex, "").trim()
 
-        val jsonPayload = match.groupValues.getOrNull(1)
-            ?.trim()
-            ?.removePrefix("```json")
-            ?.removePrefix("```")
-            ?.removeSuffix("```")
-            ?.trim()
-            .orEmpty()
+        val actionMatch = actionBlockRegex.find(withoutPlan)
+        val cleanText = withoutPlan.replace(actionBlockRegex, "").trim()
 
-        val parsedPlan = runCatching {
-            json.decodeFromString<AutomationPlan>(jsonPayload)
-        }.getOrNull()
-
-        val guardedPlan = parsedPlan?.takeIf { it.steps.isNotEmpty() }?.let { plan ->
-            val (requiresConfirm, reason) = SensitiveActionGuard.evaluate(originalInstruction, plan)
-            if (requiresConfirm) {
-                plan.copy(
-                    requiresConfirmation = true,
-                    confirmationPrompt = reason ?: plan.confirmationPrompt
-                )
-            } else {
-                plan
+        val parsedTaskPlan = planMatch?.groupValues?.getOrNull(1)
+            ?.let(::stripCodeFence)
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { payload ->
+                runCatching { json.decodeFromString<TaskPlan>(payload) }.getOrNull()
             }
-        }
+            ?.takeIf { it.stages.isNotEmpty() }
+            ?.let { plan -> evaluateTaskPlanSafety(originalInstruction, plan) }
+
+        val parsedActionPlan = actionMatch?.groupValues?.getOrNull(1)
+            ?.let(::stripCodeFence)
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { payload ->
+                runCatching { json.decodeFromString<AutomationPlan>(payload) }.getOrNull()
+            }
+            ?.takeIf { it.steps.isNotEmpty() }
+            ?.let { plan ->
+                val (requiresConfirm, reason) = SensitiveActionGuard.evaluate(originalInstruction, plan)
+                if (requiresConfirm) {
+                    plan.copy(
+                        requiresConfirmation = true,
+                        confirmationPrompt = reason ?: plan.confirmationPrompt
+                    )
+                } else {
+                    plan
+                }
+            }
 
         val displayText = cleanText.ifBlank {
-            guardedPlan?.summary ?: "I've prepared that action for you."
+            parsedTaskPlan?.explanation?.takeIf { it.isNotBlank() }
+                ?: parsedTaskPlan?.summary
+                ?: parsedActionPlan?.summary
+                ?: "I'm ready whenever you are."
         }
 
         return ParsedAssistantReply(
             spokenAndDisplayText = displayText,
-            automationPlan = guardedPlan
+            automationPlan = if (parsedTaskPlan == null) parsedActionPlan else null,
+            taskPlan = parsedTaskPlan,
+            memorySignals = memorySignals
         )
+    }
+
+    private fun stripCodeFence(raw: String): String {
+        return raw.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+    }
+
+    private fun evaluateTaskPlanSafety(instruction: String, plan: TaskPlan): TaskPlan {
+        // Note: PREPARE_EMAIL handles its own explicit interactive approval card right before
+        // opening the mail client, whereas standalone destructive UI steps still trigger upfront confirmation.
+        val hasDirectSensitiveUiStep = plan.stages
+            .filter { it.type == TaskStageType.UI_AUTOMATION }
+            .any { stage ->
+                val dummyPlan = AutomationPlan(summary = stage.explanation.ifBlank { plan.summary }, steps = stage.uiSteps)
+                SensitiveActionGuard.evaluate(instruction, dummyPlan).first
+            }
+
+        return if (hasDirectSensitiveUiStep && !plan.requiresConfirmation) {
+            plan.copy(
+                requiresConfirmation = true,
+                confirmationPrompt = plan.confirmationPrompt
+                    ?: "This multi-step plan contains sensitive UI interactions. Confirm before Nova runs: ${plan.summary}"
+            )
+        } else {
+            plan
+        }
     }
 }

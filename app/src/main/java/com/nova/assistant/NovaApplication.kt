@@ -6,6 +6,7 @@ import com.nova.assistant.accessibility.DemonstrationRecorder
 import com.nova.assistant.accessibility.NovaAccessibilityService
 import com.nova.assistant.accessibility.WorkflowEngine
 import com.nova.assistant.ai.GroqClient
+import com.nova.assistant.ai.WebResearchTool
 import com.nova.assistant.data.local.NovaDatabase
 import com.nova.assistant.data.preferences.SecureKeyStore
 import com.nova.assistant.data.preferences.SettingsRepository
@@ -28,6 +29,7 @@ class NovaApplication : Application() {
         val speechRecognizer = NovaSpeechRecognizer(this)
         val textToSpeech = NovaTextToSpeech(this)
         val groqClient = GroqClient()
+        val webResearchTool = WebResearchTool()
         val automationExecutor = AutomationExecutor(this)
         val demonstrationRecorder = DemonstrationRecorder(this)
         val workflowEngine = WorkflowEngine(this)
@@ -43,6 +45,7 @@ class NovaApplication : Application() {
             speechRecognizer = speechRecognizer,
             textToSpeech = textToSpeech,
             groqClient = groqClient,
+            webResearchTool = webResearchTool,
             automationExecutor = automationExecutor,
             demonstrationRecorder = demonstrationRecorder,
             workflowEngine = workflowEngine

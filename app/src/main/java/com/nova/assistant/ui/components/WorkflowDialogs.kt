@@ -32,7 +32,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -41,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import com.nova.assistant.accessibility.AssistanceResolution
 import com.nova.assistant.domain.DemonstrationRecordingState
 import com.nova.assistant.domain.LiveWorkflowProgress
+import com.nova.assistant.domain.PendingExternalAction
 import com.nova.assistant.domain.PendingSkillParameterPrompt
 import com.nova.assistant.domain.UserAssistancePrompt
 import com.nova.assistant.domain.WorkflowExecutionState
@@ -359,6 +362,85 @@ fun UserAssistanceDialog(
                 ) {
                     Text("Retry", color = Color(0xFF04101A), fontWeight = FontWeight.SemiBold)
                 }
+            }
+        }
+    )
+}
+
+@Composable
+fun ExternalActionApprovalDialog(
+    action: PendingExternalAction,
+    onApproveEmailDraft: (recipient: String, subject: String, body: String) -> Unit,
+    onCancel: () -> Unit
+) {
+    var recipient by remember(action.taskId) { mutableStateOf(action.recipient) }
+    var subject by remember(action.taskId) { mutableStateOf(action.subject) }
+    var body by remember(action.taskId) { mutableStateOf(action.body) }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = NovaTextPrimary,
+        unfocusedTextColor = NovaTextPrimary,
+        focusedBorderColor = NovaCyan,
+        unfocusedBorderColor = NovaSurfaceBorder
+    )
+
+    AlertDialog(
+        onDismissRequest = onCancel,
+        containerColor = NovaSurface,
+        title = {
+            Text(
+                text = action.title,
+                color = NovaAmber,
+                style = MaterialTheme.typography.titleMedium
+            )
+        },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = action.reason,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = NovaTextSecondary
+                )
+                OutlinedTextField(
+                    value = recipient,
+                    onValueChange = { recipient = it },
+                    label = { Text("Recipient (To)") },
+                    placeholder = { Text("name@example.com") },
+                    singleLine = true,
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = subject,
+                    onValueChange = { subject = it },
+                    label = { Text("Subject") },
+                    singleLine = true,
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = body,
+                    onValueChange = { body = it },
+                    label = { Text("Prepared Email Body") },
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onApproveEmailDraft(recipient.trim(), subject.trim(), body.trim()) },
+                colors = ButtonDefaults.buttonColors(containerColor = NovaCyan)
+            ) {
+                Text("Open Email Draft", color = Color(0xFF04101A), fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onCancel) {
+                Text("Cancel", color = NovaTextPrimary)
             }
         }
     )

@@ -7,7 +7,7 @@ export default function App() {
             Native Android Kotlin &amp; Jetpack Compose Project
           </p>
           <h1 className="text-2xl font-semibold text-white">
-            Nova — AI-Powered Android Personal Assistant (Phases 1 &amp; 2)
+            Nova — AI-Powered Android Personal Companion (Phases 1–3)
           </h1>
           <p className="text-sm text-slate-400">
             This repository contains the native Android source code powered by Groq AI and configured for Codemagic.io APK builds.
@@ -25,19 +25,17 @@ export default function App() {
         </section>
 
         <section className="space-y-3 bg-[#0E1420] border border-slate-800 rounded-xl p-5">
-          <h2 className="text-base font-medium text-white">Implemented Android Modules (Phases 1 &amp; 2)</h2>
+          <h2 className="text-base font-medium text-white">Implemented Android Modules (Phases 1–3)</h2>
           <ul className="space-y-1.5 text-sm text-slate-300 font-mono">
             <li>app/src/main/java/com/nova/assistant/MainActivity.kt</li>
             <li>app/src/main/java/com/nova/assistant/NovaCoordinator.kt</li>
-            <li>app/src/main/java/com/nova/assistant/ai/GroqClient.kt</li>
+            <li>app/src/main/java/com/nova/assistant/ai/GroqClient.kt &amp; WebResearchTool.kt</li>
+            <li>app/src/main/java/com/nova/assistant/domain/MemoryContextBuilder.kt &amp; TaskPlanModels.kt</li>
+            <li>app/src/main/java/com/nova/assistant/ui/screens/MemoryScreen.kt &amp; SkillsScreen.kt</li>
+            <li>app/src/main/java/com/nova/assistant/ui/components/WorkflowStepEditorDialog.kt</li>
             <li>app/src/main/java/com/nova/assistant/overlay/NovaOverlayService.kt</li>
-            <li>app/src/main/java/com/nova/assistant/ui/components/NovaAvatarCanvas.kt</li>
-            <li>app/src/main/java/com/nova/assistant/accessibility/NovaAccessibilityService.kt</li>
-            <li>app/src/main/java/com/nova/assistant/accessibility/DemonstrationRecorder.kt</li>
-            <li>app/src/main/java/com/nova/assistant/accessibility/WorkflowEngine.kt</li>
-            <li>app/src/main/java/com/nova/assistant/domain/SkillMatcher.kt &amp; WorkflowSerializer.kt</li>
-            <li>app/src/main/java/com/nova/assistant/ui/screens/SkillsScreen.kt</li>
-            <li>app/src/main/java/com/nova/assistant/data/local/NovaDatabase.kt (v2)</li>
+            <li>app/src/main/java/com/nova/assistant/accessibility/WorkflowEngine.kt &amp; AutomationExecutor.kt</li>
+            <li>app/src/main/java/com/nova/assistant/data/local/NovaDatabase.kt (v3)</li>
           </ul>
         </section>
       </div>

@@ -31,14 +31,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -48,6 +43,7 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -64,11 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nova.assistant.NovaCoordinator
 import com.nova.assistant.data.local.SkillEntity
-import com.nova.assistant.domain.AutomationActionType
-import com.nova.assistant.domain.ConditionType
 import com.nova.assistant.domain.DemonstrationRecordingState
-import com.nova.assistant.domain.ScrollDirection
-import com.nova.assistant.domain.StepCondition
 import com.nova.assistant.domain.WorkflowDefinition
 import com.nova.assistant.domain.WorkflowExecutionState
 import com.nova.assistant.domain.WorkflowParameter
@@ -76,7 +68,10 @@ import com.nova.assistant.domain.WorkflowSerializer
 import com.nova.assistant.domain.WorkflowStep
 import com.nova.assistant.overlay.NovaOverlayService
 import com.nova.assistant.ui.components.DemonstrationRecordingBar
+import com.nova.assistant.ui.components.EditableWorkflowStepRow
 import com.nova.assistant.ui.components.LiveWorkflowControlBar
+import com.nova.assistant.ui.components.WorkflowParameterEditorModal
+import com.nova.assistant.ui.components.WorkflowStepEditorModal
 import com.nova.assistant.ui.theme.NovaAmber
 import com.nova.assistant.ui.theme.NovaCoral
 import com.nova.assistant.ui.theme.NovaCyan
@@ -91,7 +86,6 @@ import com.nova.assistant.ui.theme.NovaTextSecondary
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.UUID
 
 @Composable
 fun SkillsScreen(
@@ -368,16 +362,12 @@ fun SkillsScreen(
         }
     }
 
-    // Demonstration Review & Save Dialog
+    // Demonstration Review & Save Dialog (Fully Editable)
     if (demoState == DemonstrationRecordingState.REVIEWING) {
         DemonstrationReviewDialog(
             capturedSteps = capturedSteps,
             isAnalyzing = isAnalyzingDemo,
             synthesizedDraft = synthesizedDraft,
-            onRemoveStep = { coordinator.removeCapturedDemonstrationStep(it) },
-            onToggleStepParam = { id, isParam, key ->
-                coordinator.toggleDemoStepParameter(id, isParam, key)
-            },
             onSave = { name, desc, def ->
                 coordinator.saveReviewedDemonstrationSkill(name, desc, def)
             },
@@ -544,27 +534,60 @@ private fun DemonstrationReviewDialog(
     capturedSteps: List<com.nova.assistant.domain.DemonstratedInteraction>,
     isAnalyzing: Boolean,
     synthesizedDraft: Pair<String, WorkflowDefinition>?,
-    onRemoveStep: (String) -> Unit,
-    onToggleStepParam: (String, Boolean, String) -> Unit,
     onSave: (String, String, WorkflowDefinition) -> Unit,
     onDiscard: () -> Unit
 ) {
     val fallback = remember(capturedSteps) {
         WorkflowSerializer.buildFallbackWorkflowFromDemonstration(capturedSteps)
     }
-    val effectiveDraft = synthesizedDraft ?: fallback
 
-    var skillName by remember(effectiveDraft.first) { mutableStateOf(effectiveDraft.first) }
-    var purpose by remember(effectiveDraft.second.purpose) { mutableStateOf(effectiveDraft.second.purpose) }
-    var requiresConfirm by remember(effectiveDraft.second.requiresConfirmation) {
-        mutableStateOf(effectiveDraft.second.requiresConfirmation)
+    var hasUserEdited by remember { mutableStateOf(false) }
+    var skillName by remember { mutableStateOf(fallback.first) }
+    var purpose by remember { mutableStateOf(fallback.second.purpose) }
+    var triggersCsv by remember { mutableStateOf(fallback.second.triggerPhrases.joinToString(", ")) }
+    var requiresConfirm by remember { mutableStateOf(fallback.second.requiresConfirmation) }
+    val parameters = remember {
+        mutableStateListOf<WorkflowParameter>().apply { addAll(fallback.second.parameters) }
     }
+    val steps = remember {
+        mutableStateListOf<WorkflowStep>().apply { addAll(fallback.second.steps) }
+    }
+
+    LaunchedEffect(synthesizedDraft) {
+        val draft = synthesizedDraft ?: return@LaunchedEffect
+        if (!hasUserEdited && draft.second.steps.isNotEmpty()) {
+            skillName = draft.first
+            purpose = draft.second.purpose
+            triggersCsv = draft.second.triggerPhrases.joinToString(", ")
+            requiresConfirm = draft.second.requiresConfirmation
+            parameters.clear()
+            parameters.addAll(draft.second.parameters)
+            steps.clear()
+            steps.addAll(draft.second.steps)
+        }
+    }
+
+    var editingStepIndex by remember { mutableStateOf<Int?>(null) }
+    var showAddStepDialog by remember { mutableStateOf(false) }
+    var editingParamIndex by remember { mutableStateOf<Int?>(null) }
+    var showAddParamDialog by remember { mutableStateOf(false) }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = NovaTextPrimary,
+        unfocusedTextColor = NovaTextPrimary,
+        focusedBorderColor = NovaCyan,
+        unfocusedBorderColor = NovaSurfaceBorder
+    )
 
     AlertDialog(
         onDismissRequest = onDiscard,
         containerColor = NovaSurface,
         title = {
-            Text("Review Recorded Demonstration", color = NovaTextPrimary, style = MaterialTheme.typography.titleMedium)
+            Text(
+                text = "Review & Edit Demonstration",
+                color = NovaTextPrimary,
+                style = MaterialTheme.typography.titleMedium
+            )
         },
         text = {
             Column(
@@ -575,107 +598,170 @@ private fun DemonstrationReviewDialog(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), color = NovaCyan, strokeWidth = 2.dp)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Nova is analyzing the task purpose and parameters...", color = NovaCyan, style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            text = "Nova is analyzing the task purpose and parameters...",
+                            color = NovaCyan,
+                            style = MaterialTheme.typography.labelMedium
+                        )
                     }
                 }
 
                 OutlinedTextField(
                     value = skillName,
-                    onValueChange = { skillName = it },
+                    onValueChange = {
+                        hasUserEdited = true
+                        skillName = it
+                    },
                     label = { Text("Skill Name") },
                     singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = NovaTextPrimary,
-                        unfocusedTextColor = NovaTextPrimary,
-                        focusedBorderColor = NovaCyan,
-                        unfocusedBorderColor = NovaSurfaceBorder
-                    ),
+                    colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
 
                 OutlinedTextField(
                     value = purpose,
-                    onValueChange = { purpose = it },
+                    onValueChange = {
+                        hasUserEdited = true
+                        purpose = it
+                    },
                     label = { Text("Purpose") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = NovaTextPrimary,
-                        unfocusedTextColor = NovaTextPrimary,
-                        focusedBorderColor = NovaCyan,
-                        unfocusedBorderColor = NovaSurfaceBorder
-                    ),
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = triggersCsv,
+                    onValueChange = {
+                        hasUserEdited = true
+                        triggersCsv = it
+                    },
+                    label = { Text("Trigger Phrases (comma-separated)") },
+                    colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = requiresConfirm, onCheckedChange = { requiresConfirm = it })
+                    Checkbox(
+                        checked = requiresConfirm,
+                        onCheckedChange = {
+                            hasUserEdited = true
+                            requiresConfirm = it
+                        }
+                    )
                     Text("Ask confirmation before running", style = MaterialTheme.typography.labelMedium, color = NovaTextPrimary)
                 }
 
-                Text(
-                    text = "Captured Sequence (${capturedSteps.size} steps):",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = NovaCyan
-                )
-
-                if (capturedSteps.isEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Text(
-                        text = "No interactions were recorded. Make sure Nova Accessibility Service is enabled and interact with target apps before stopping.",
+                        text = "Reusable Parameters (${parameters.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = NovaEmerald,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    OutlinedButton(onClick = { showAddParamDialog = true }) {
+                        Icon(Icons.Default.Add, contentDescription = null, tint = NovaEmerald, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Add Param", color = NovaEmerald)
+                    }
+                }
+
+                parameters.forEachIndexed { pIdx, param ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = NovaSurfaceElevated,
+                        border = BorderStroke(1.dp, NovaSurfaceBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${param.label} ({{${param.key}}})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = NovaTextPrimary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Default: \"${param.defaultValue}\"${if (param.required) " • Required" else ""}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = NovaTextSecondary
+                                )
+                            }
+                            IconButton(
+                                onClick = { editingParamIndex = pIdx },
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Icon(Icons.Default.Edit, contentDescription = "Edit parameter", tint = NovaCyan, modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(
+                                onClick = {
+                                    hasUserEdited = true
+                                    parameters.removeAt(pIdx)
+                                },
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = "Delete parameter", tint = NovaCoral, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Workflow Steps (${steps.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = NovaCyan,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    OutlinedButton(onClick = { showAddStepDialog = true }) {
+                        Icon(Icons.Default.Add, contentDescription = null, tint = NovaCyan, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Add Step", color = NovaCyan)
+                    }
+                }
+
+                if (steps.isEmpty()) {
+                    Text(
+                        text = "No steps remaining. Tap \"Add Step\" above or ensure Nova Accessibility Service is enabled during recording.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = NovaAmber
                     )
                 } else {
-                    capturedSteps.forEachIndexed { idx, step ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = NovaSurfaceElevated,
-                            border = BorderStroke(1.dp, NovaSurfaceBorder)
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = "${idx + 1}. ${step.action.name} • ${step.appName ?: step.packageName ?: ""}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = NovaTextPrimary,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    IconButton(
-                                        onClick = { onRemoveStep(step.id) },
-                                        modifier = Modifier.size(26.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Delete,
-                                            contentDescription = "Remove step",
-                                            tint = NovaCoral,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
+                    steps.forEachIndexed { idx, step ->
+                        EditableWorkflowStepRow(
+                            index = idx,
+                            totalCount = steps.size,
+                            step = step,
+                            onMoveUp = {
+                                if (idx > 0) {
+                                    hasUserEdited = true
+                                    val moved = steps.removeAt(idx)
+                                    steps.add(idx - 1, moved)
                                 }
-                                val meta = listOfNotNull(
-                                    step.viewId?.let { "#$it" },
-                                    step.elementText?.let { "\"$it\"" },
-                                    step.elementDescription?.let { "desc:$it" },
-                                    step.inputValue?.let { "input:\"$it\"" }
-                                ).joinToString(" | ")
-                                if (meta.isNotEmpty()) {
-                                    Text(text = meta, style = MaterialTheme.typography.labelMedium, color = NovaTextSecondary)
+                            },
+                            onMoveDown = {
+                                if (idx < steps.lastIndex) {
+                                    hasUserEdited = true
+                                    val moved = steps.removeAt(idx)
+                                    steps.add(idx + 1, moved)
                                 }
-                                if (step.action == AutomationActionType.FIND_AND_INPUT) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Checkbox(
-                                            checked = step.isParameterCandidate,
-                                            onCheckedChange = { checked ->
-                                                onToggleStepParam(step.id, checked, step.suggestedParamKey ?: "input_${idx + 1}")
-                                            }
-                                        )
-                                        Text(
-                                            text = "Reusable parameter (${step.suggestedParamKey ?: "input"})",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = NovaEmerald
-                                        )
-                                    }
-                                }
+                            },
+                            onEdit = { editingStepIndex = idx },
+                            onDelete = {
+                                hasUserEdited = true
+                                steps.removeAt(idx)
                             }
-                        }
+                        )
                     }
                 }
             }
@@ -683,21 +769,19 @@ private fun DemonstrationReviewDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val rebuilt = WorkflowSerializer.buildFallbackWorkflowFromDemonstration(capturedSteps).second
-                    val mergedDef = if (synthesizedDraft != null && synthesizedDraft.second.steps.size == capturedSteps.size) {
-                        synthesizedDraft.second.copy(
-                            purpose = purpose,
-                            requiresConfirmation = requiresConfirm
-                        )
-                    } else {
-                        rebuilt.copy(
-                            purpose = purpose,
-                            requiresConfirmation = requiresConfirm
-                        )
-                    }
-                    onSave(skillName, purpose, mergedDef)
+                    val editedDefinition = WorkflowDefinition(
+                        purpose = purpose.trim(),
+                        triggerPhrases = triggersCsv
+                            .split(',')
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() },
+                        parameters = parameters.toList(),
+                        steps = steps.toList(),
+                        requiresConfirmation = requiresConfirm
+                    )
+                    onSave(skillName, purpose, editedDefinition)
                 },
-                enabled = capturedSteps.isNotEmpty(),
+                enabled = skillName.isNotBlank() && steps.isNotEmpty(),
                 colors = ButtonDefaults.buttonColors(containerColor = NovaCyan)
             ) {
                 Text("Save Skill", color = Color(0xFF04101A), fontWeight = FontWeight.SemiBold)
@@ -709,9 +793,66 @@ private fun DemonstrationReviewDialog(
             }
         }
     )
+
+    editingStepIndex?.let { idx ->
+        if (idx in steps.indices) {
+            WorkflowStepEditorModal(
+                stepNumber = idx + 1,
+                initialStep = steps[idx],
+                onDismiss = { editingStepIndex = null },
+                onSave = { updated ->
+                    hasUserEdited = true
+                    steps[idx] = updated
+                    syncParameterIfPresent(updated, parameters)
+                    editingStepIndex = null
+                }
+            )
+        }
+    }
+
+    if (showAddStepDialog) {
+        WorkflowStepEditorModal(
+            stepNumber = null,
+            initialStep = null,
+            onDismiss = { showAddStepDialog = false },
+            onSave = { added ->
+                hasUserEdited = true
+                steps.add(added)
+                syncParameterIfPresent(added, parameters)
+                showAddStepDialog = false
+            }
+        )
+    }
+
+    editingParamIndex?.let { pIdx ->
+        if (pIdx in parameters.indices) {
+            WorkflowParameterEditorModal(
+                initialParam = parameters[pIdx],
+                onDismiss = { editingParamIndex = null },
+                onSave = { updated ->
+                    hasUserEdited = true
+                    parameters[pIdx] = updated
+                    editingParamIndex = null
+                }
+            )
+        }
+    }
+
+    if (showAddParamDialog) {
+        WorkflowParameterEditorModal(
+            initialParam = null,
+            onDismiss = { showAddParamDialog = false },
+            onSave = { added ->
+                hasUserEdited = true
+                if (parameters.none { it.key == added.key }) {
+                    parameters.add(added)
+                }
+                showAddParamDialog = false
+            }
+        )
+    }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun WorkflowEditorDialog(
     existingSkill: SkillEntity?,
@@ -735,15 +876,17 @@ private fun WorkflowEditorDialog(
         mutableStateListOf<WorkflowStep>().apply { addAll(initialDefinition.steps) }
     }
 
-    var newAction by remember { mutableStateOf(AutomationActionType.OPEN_APP) }
-    var actionMenuOpen by remember { mutableStateOf(false) }
-    var newCondition by remember { mutableStateOf(ConditionType.ALWAYS) }
-    var condMenuOpen by remember { mutableStateOf(false) }
-    var newAppName by remember { mutableStateOf("") }
-    var newTargetText by remember { mutableStateOf("") }
-    var newTargetViewId by remember { mutableStateOf("") }
-    var newInputText by remember { mutableStateOf("") }
-    var newParamKey by remember { mutableStateOf("") }
+    var editingStepIndex by remember { mutableStateOf<Int?>(null) }
+    var showAddStepDialog by remember { mutableStateOf(false) }
+    var editingParamIndex by remember { mutableStateOf<Int?>(null) }
+    var showAddParamDialog by remember { mutableStateOf(false) }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = NovaTextPrimary,
+        unfocusedTextColor = NovaTextPrimary,
+        focusedBorderColor = NovaCyan,
+        unfocusedBorderColor = NovaSurfaceBorder
+    )
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -766,24 +909,14 @@ private fun WorkflowEditorDialog(
                     label = { Text("Skill Name") },
                     placeholder = { Text("e.g. Daily Data Entry") },
                     singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = NovaTextPrimary,
-                        unfocusedTextColor = NovaTextPrimary,
-                        focusedBorderColor = NovaCyan,
-                        unfocusedBorderColor = NovaSurfaceBorder
-                    ),
+                    colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = description,
                     onValueChange = { description = it },
                     label = { Text("Purpose / Description") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = NovaTextPrimary,
-                        unfocusedTextColor = NovaTextPrimary,
-                        focusedBorderColor = NovaCyan,
-                        unfocusedBorderColor = NovaSurfaceBorder
-                    ),
+                    colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
@@ -791,12 +924,7 @@ private fun WorkflowEditorDialog(
                     onValueChange = { triggersCsv = it },
                     label = { Text("Trigger Phrases (comma-separated)") },
                     placeholder = { Text("daily data entry, run data entry") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = NovaTextPrimary,
-                        unfocusedTextColor = NovaTextPrimary,
-                        focusedBorderColor = NovaCyan,
-                        unfocusedBorderColor = NovaSurfaceBorder
-                    ),
+                    colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
 
@@ -809,212 +937,92 @@ private fun WorkflowEditorDialog(
                     Text("Require confirmation before running", style = MaterialTheme.typography.labelMedium, color = NovaTextPrimary)
                 }
 
-                // Existing steps
-                Text("Workflow Steps (${steps.size})", style = MaterialTheme.typography.titleMedium, color = NovaCyan)
-                steps.forEachIndexed { idx, step ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Parameters (${params.size})", style = MaterialTheme.typography.labelMedium, color = NovaEmerald, fontWeight = FontWeight.SemiBold)
+                    OutlinedButton(onClick = { showAddParamDialog = true }) {
+                        Icon(Icons.Default.Add, contentDescription = null, tint = NovaEmerald, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Add Param", color = NovaEmerald)
+                    }
+                }
+
+                params.forEachIndexed { pIdx, param ->
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = NovaSurfaceElevated,
-                        border = BorderStroke(1.dp, NovaSurfaceBorder)
+                        border = BorderStroke(1.dp, NovaSurfaceBorder),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(10.dp)
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "${idx + 1}. ${step.action.name}",
+                                    text = "${param.label} ({{${param.key}}})",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = NovaTextPrimary,
                                     fontWeight = FontWeight.SemiBold
                                 )
-                                val detail = listOfNotNull(
-                                    step.appName,
-                                    step.targetText,
-                                    step.targetViewId?.let { "#$it" },
-                                    step.inputText,
-                                    if (step.condition.type != ConditionType.ALWAYS) "if ${step.condition.type.name}" else null
-                                ).joinToString(" • ")
-                                if (detail.isNotEmpty()) {
-                                    Text(detail, style = MaterialTheme.typography.labelMedium, color = NovaTextSecondary)
-                                }
+                                Text(
+                                    text = "Default: \"${param.defaultValue}\"",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = NovaTextSecondary
+                                )
                             }
                             IconButton(
-                                onClick = { steps.removeAt(idx) },
-                                modifier = Modifier.size(28.dp)
+                                onClick = { editingParamIndex = pIdx },
+                                modifier = Modifier.size(26.dp)
                             ) {
-                                Icon(Icons.Default.Delete, contentDescription = "Remove step", tint = NovaCoral, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.Edit, contentDescription = "Edit parameter", tint = NovaCyan, modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(
+                                onClick = { params.removeAt(pIdx) },
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = "Delete parameter", tint = NovaCoral, modifier = Modifier.size(16.dp))
                             }
                         }
                     }
                 }
 
-                // Add Step Builder
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = NovaObsidian,
-                    border = BorderStroke(1.dp, NovaSurfaceBorder)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(10.dp)
-                    ) {
-                        Text("Add Step", style = MaterialTheme.typography.labelMedium, color = NovaEmerald)
-
-                        ExposedDropdownMenuBox(
-                            expanded = actionMenuOpen,
-                            onExpandedChange = { actionMenuOpen = !actionMenuOpen }
-                        ) {
-                            OutlinedTextField(
-                                value = newAction.name,
-                                onValueChange = {},
-                                readOnly = true,
-                                label = { Text("Action") },
-                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = actionMenuOpen) },
-                                modifier = Modifier
-                                    .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
-                                    .fillMaxWidth()
-                            )
-                            ExposedDropdownMenu(
-                                expanded = actionMenuOpen,
-                                onDismissRequest = { actionMenuOpen = false }
-                            ) {
-                                AutomationActionType.entries.forEach { action ->
-                                    DropdownMenuItem(
-                                        text = { Text(action.name) },
-                                        onClick = {
-                                            newAction = action
-                                            actionMenuOpen = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-
-                        if (newAction == AutomationActionType.OPEN_APP) {
-                            OutlinedTextField(
-                                value = newAppName,
-                                onValueChange = { newAppName = it },
-                                label = { Text("App Name (e.g. Chrome)") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-
-                        if (newAction == AutomationActionType.FIND_AND_CLICK || newAction == AutomationActionType.FIND_AND_INPUT) {
-                            OutlinedTextField(
-                                value = newTargetText,
-                                onValueChange = { newTargetText = it },
-                                label = { Text("Target Text or Description") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = newTargetViewId,
-                                onValueChange = { newTargetViewId = it },
-                                label = { Text("Target View ID (optional)") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-
-                        if (newAction == AutomationActionType.FIND_AND_INPUT) {
-                            OutlinedTextField(
-                                value = newInputText,
-                                onValueChange = { newInputText = it },
-                                label = { Text("Text to Enter (or {{param_key}})") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = newParamKey,
-                                onValueChange = { newParamKey = it },
-                                label = { Text("Parameter Key (optional, e.g. query)") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-
-                        ExposedDropdownMenuBox(
-                            expanded = condMenuOpen,
-                            onExpandedChange = { condMenuOpen = !condMenuOpen }
-                        ) {
-                            OutlinedTextField(
-                                value = newCondition.name,
-                                onValueChange = {},
-                                readOnly = true,
-                                label = { Text("Condition") },
-                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = condMenuOpen) },
-                                modifier = Modifier
-                                    .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
-                                    .fillMaxWidth()
-                            )
-                            ExposedDropdownMenu(
-                                expanded = condMenuOpen,
-                                onDismissRequest = { condMenuOpen = false }
-                            ) {
-                                ConditionType.entries.forEach { cond ->
-                                    DropdownMenuItem(
-                                        text = { Text(cond.name) },
-                                        onClick = {
-                                            newCondition = cond
-                                            condMenuOpen = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                val cleanParam = newParamKey.trim()
-                                if (cleanParam.isNotEmpty() && params.none { it.key == cleanParam }) {
-                                    params += WorkflowParameter(
-                                        key = cleanParam,
-                                        label = cleanParam.replace('_', ' ').replaceFirstChar { it.uppercase() },
-                                        defaultValue = newInputText.trim(),
-                                        required = true
-                                    )
-                                }
-                                steps += WorkflowStep(
-                                    id = UUID.randomUUID().toString(),
-                                    action = newAction,
-                                    appName = newAppName.trim().ifEmpty { null },
-                                    targetText = newTargetText.trim().ifEmpty { null },
-                                    targetDescription = newTargetText.trim().ifEmpty { null },
-                                    targetViewId = newTargetViewId.trim().ifEmpty { null },
-                                    inputText = if (cleanParam.isNotEmpty() && newInputText.isBlank()) {
-                                        "{{$cleanParam}}"
-                                    } else {
-                                        newInputText.trim().ifEmpty { null }
-                                    },
-                                    parameterKey = cleanParam.ifEmpty { null },
-                                    direction = if (newAction == AutomationActionType.SCROLL || newAction == AutomationActionType.SWIPE) {
-                                        ScrollDirection.DOWN
-                                    } else {
-                                        null
-                                    },
-                                    condition = StepCondition(
-                                        type = newCondition,
-                                        targetText = newTargetText.trim().ifEmpty { null },
-                                        targetViewId = newTargetViewId.trim().ifEmpty { null }
-                                    )
-                                )
-                                newAppName = ""
-                                newTargetText = ""
-                                newTargetViewId = ""
-                                newInputText = ""
-                                newParamKey = ""
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(Icons.Default.Add, contentDescription = null, tint = NovaCyan)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Append Step", color = NovaCyan)
-                        }
+                    Text("Workflow Steps (${steps.size})", style = MaterialTheme.typography.titleMedium, color = NovaCyan)
+                    OutlinedButton(onClick = { showAddStepDialog = true }) {
+                        Icon(Icons.Default.Add, contentDescription = null, tint = NovaCyan, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Add Step", color = NovaCyan)
                     }
+                }
+
+                steps.forEachIndexed { idx, step ->
+                    EditableWorkflowStepRow(
+                        index = idx,
+                        totalCount = steps.size,
+                        step = step,
+                        onMoveUp = {
+                            if (idx > 0) {
+                                val moved = steps.removeAt(idx)
+                                steps.add(idx - 1, moved)
+                            }
+                        },
+                        onMoveDown = {
+                            if (idx < steps.lastIndex) {
+                                val moved = steps.removeAt(idx)
+                                steps.add(idx + 1, moved)
+                            }
+                        },
+                        onEdit = { editingStepIndex = idx },
+                        onDelete = { steps.removeAt(idx) }
+                    )
                 }
             }
         },
@@ -1042,4 +1050,75 @@ private fun WorkflowEditorDialog(
             }
         }
     )
+
+    editingStepIndex?.let { idx ->
+        if (idx in steps.indices) {
+            WorkflowStepEditorModal(
+                stepNumber = idx + 1,
+                initialStep = steps[idx],
+                onDismiss = { editingStepIndex = null },
+                onSave = { updated ->
+                    steps[idx] = updated
+                    syncParameterIfPresent(updated, params)
+                    editingStepIndex = null
+                }
+            )
+        }
+    }
+
+    if (showAddStepDialog) {
+        WorkflowStepEditorModal(
+            stepNumber = null,
+            initialStep = null,
+            onDismiss = { showAddStepDialog = false },
+            onSave = { added ->
+                steps.add(added)
+                syncParameterIfPresent(added, params)
+                showAddStepDialog = false
+            }
+        )
+    }
+
+    editingParamIndex?.let { pIdx ->
+        if (pIdx in params.indices) {
+            WorkflowParameterEditorModal(
+                initialParam = params[pIdx],
+                onDismiss = { editingParamIndex = null },
+                onSave = { updated ->
+                    params[pIdx] = updated
+                    editingParamIndex = null
+                }
+            )
+        }
+    }
+
+    if (showAddParamDialog) {
+        WorkflowParameterEditorModal(
+            initialParam = null,
+            onDismiss = { showAddParamDialog = false },
+            onSave = { added ->
+                if (params.none { it.key == added.key }) {
+                    params.add(added)
+                }
+                showAddParamDialog = false
+            }
+        )
+    }
+}
+
+private fun syncParameterIfPresent(
+    step: WorkflowStep,
+    parameters: androidx.compose.runtime.snapshots.SnapshotStateList<WorkflowParameter>
+) {
+    val cleanKey = step.parameterKey?.trim().orEmpty()
+    if (cleanKey.isNotEmpty() && parameters.none { it.key == cleanKey }) {
+        parameters.add(
+            WorkflowParameter(
+                key = cleanKey,
+                label = cleanKey.replace('_', ' ').replaceFirstChar { it.uppercase() },
+                defaultValue = step.inputText?.removeSurrounding("{{", "}}")?.takeIf { it != cleanKey }.orEmpty(),
+                required = true
+            )
+        )
+    }
 }

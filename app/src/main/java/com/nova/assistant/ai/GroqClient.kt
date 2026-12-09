@@ -2,6 +2,7 @@ package com.nova.assistant.ai
 
 import com.nova.assistant.data.local.MessageEntity
 import com.nova.assistant.domain.ActionPlanParser
+import com.nova.assistant.domain.AutomationStep
 import com.nova.assistant.domain.DemonstratedInteraction
 import com.nova.assistant.domain.MessageRole
 import com.nova.assistant.domain.ParsedAssistantReply
@@ -46,6 +47,7 @@ class GroqClient {
 
     private val json = Json {
         ignoreUnknownKeys = true
+        isLenient = true
         encodeDefaults = true
     }
 
@@ -90,7 +92,8 @@ class GroqClient {
         model: String,
         history: List<MessageEntity>,
         userInput: String,
-        activeScreenSummary: String?
+        activeScreenSummary: String?,
+        memoryContext: String = ""
     ): GroqResult = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isBlank()) {
@@ -101,7 +104,14 @@ class GroqClient {
         }
 
         val chatMessages = mutableListOf<GroqMessage>()
-        chatMessages += GroqMessage(role = "system", content = SYSTEM_PROMPT)
+        val fullSystemPrompt = buildString {
+            append(SYSTEM_PROMPT)
+            if (memoryContext.isNotBlank()) {
+                append("\n\n=== PERSISTENT CONTEXTUAL MEMORY & SAVED WORKFLOWS ===\n")
+                append(memoryContext)
+            }
+        }
+        chatMessages += GroqMessage(role = "system", content = fullSystemPrompt)
 
         history
             .filter { it.role == MessageRole.USER.name || it.role == MessageRole.ASSISTANT.name }
@@ -121,28 +131,13 @@ class GroqClient {
         }
         chatMessages += GroqMessage(role = "user", content = currentPrompt)
 
-        var outcome = executeChatRequest(
+        val outcome = executeChatWithFallback(
             apiKey = cleanKey,
             model = model,
             messages = chatMessages,
-            temperature = 0.65,
-            maxCompletionTokens = 1024
+            temperature = 0.55,
+            maxCompletionTokens = 1400
         )
-
-        // Automatically discover and retry with an active Groq model if the configured model was deprecated or not found
-        if (outcome is ChatCallOutcome.HttpError && shouldRetryWithFallbackModel(outcome.code, outcome.apiErr)) {
-            val fallbackModel = fetchAvailableChatModels(cleanKey).getOrNull()
-                ?.let { available -> pickFallbackChatModel(available, failedModel = model) }
-            if (fallbackModel != null) {
-                outcome = executeChatRequest(
-                    apiKey = cleanKey,
-                    model = fallbackModel,
-                    messages = chatMessages,
-                    temperature = 0.65,
-                    maxCompletionTokens = 1024
-                )
-            }
-        }
 
         return@withContext when (outcome) {
             is ChatCallOutcome.Success -> {
@@ -173,6 +168,100 @@ class GroqClient {
             }
             is ChatCallOutcome.NetworkError -> GroqResult.Failure(userMessage = outcome.userMessage)
         }
+    }
+
+    suspend fun organizeInformation(
+        apiKey: String,
+        model: String,
+        instruction: String,
+        rawSources: String,
+        memoryContext: String = ""
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Missing Groq API key"))
+        }
+
+        val prompt = buildString {
+            append("User instruction: ").append(instruction).append("\n\n")
+            if (memoryContext.isNotBlank()) {
+                append("Known user preferences / context:\n").append(memoryContext).append("\n\n")
+            }
+            append("Collected source material:\n").append(rawSources.take(5500)).append("\n\n")
+            append("Organize the facts clearly into a structured, concise summary ready to read or include in an email. Do not invent facts absent from the sources.")
+        }
+
+        val outcome = executeChatWithFallback(
+            apiKey = cleanKey,
+            model = model,
+            messages = listOf(
+                GroqMessage(
+                    role = "system",
+                    content = "You are Nova's synthesis engine. Produce crisp, well-structured, factual summaries with clear headings or bullet points."
+                ),
+                GroqMessage(role = "user", content = prompt)
+            ),
+            temperature = 0.3,
+            maxCompletionTokens = 1024
+        )
+
+        return@withContext when (outcome) {
+            is ChatCallOutcome.Success -> {
+                val cleaned = outcome.text.trim()
+                if (cleaned.isEmpty()) Result.failure(IllegalStateException("Empty summary response"))
+                else Result.success(cleaned)
+            }
+            is ChatCallOutcome.HttpError -> Result.failure(IllegalStateException(outcome.apiErr ?: "HTTP ${outcome.code}"))
+            is ChatCallOutcome.NetworkError -> Result.failure(IllegalStateException(outcome.userMessage))
+        }
+    }
+
+    suspend fun adaptFailedUiStep(
+        apiKey: String,
+        model: String,
+        failedStep: AutomationStep,
+        failureReason: String,
+        activeScreenSummary: String
+    ): List<AutomationStep>? = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank() || activeScreenSummary.isBlank()) return@withContext null
+
+        val serializedStep = json.encodeToString(failedStep)
+        val prompt = """
+            An Android accessibility automation step failed because the app interface likely changed or a popup/dialog appeared.
+            Failed step:
+            $serializedStep
+
+            Failure reason: $failureReason
+
+            Current active Android screen elements:
+            $activeScreenSummary
+
+            Return ONLY valid JSON array of 1 to 3 replacement/recovery AutomationStep objects (no markdown fences) that accomplish the user's original intent on this visible screen, or [] if no safe recovery applies.
+            Supported actions: FIND_AND_CLICK, FIND_AND_INPUT, SUBMIT_SEARCH, SCROLL, SWIPE, PRESS_BACK, WAIT.
+        """.trimIndent()
+
+        val outcome = executeChatWithFallback(
+            apiKey = cleanKey,
+            model = model,
+            messages = listOf(
+                GroqMessage(role = "system", content = "You repair Android UI automation steps when screens change. Output pure JSON array only."),
+                GroqMessage(role = "user", content = prompt)
+            ),
+            temperature = 0.15,
+            maxCompletionTokens = 600
+        )
+
+        if (outcome !is ChatCallOutcome.Success) return@withContext null
+
+        val cleaned = outcome.text
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        return@withContext runCatching {
+            json.decodeFromString<List<AutomationStep>>(cleaned).takeIf { it.isNotEmpty() }
+        }.getOrNull()
     }
 
     suspend fun synthesizeWorkflowFromDemonstration(
@@ -223,35 +312,19 @@ class GroqClient {
             $serializedSteps
         """.trimIndent()
 
-        val messages = listOf(
-            GroqMessage(
-                role = "system",
-                content = "You convert Android UI demonstrations into reliable reusable workflows in pure JSON."
-            ),
-            GroqMessage(role = "user", content = prompt)
-        )
-
-        var outcome = executeChatRequest(
+        val outcome = executeChatWithFallback(
             apiKey = cleanKey,
             model = model,
-            messages = messages,
+            messages = listOf(
+                GroqMessage(
+                    role = "system",
+                    content = "You convert Android UI demonstrations into reliable reusable workflows in pure JSON."
+                ),
+                GroqMessage(role = "user", content = prompt)
+            ),
             temperature = 0.2,
             maxCompletionTokens = 2048
         )
-
-        if (outcome is ChatCallOutcome.HttpError && shouldRetryWithFallbackModel(outcome.code, outcome.apiErr)) {
-            val altModel = fetchAvailableChatModels(cleanKey).getOrNull()
-                ?.let { available -> pickFallbackChatModel(available, failedModel = model) }
-            if (altModel != null) {
-                outcome = executeChatRequest(
-                    apiKey = cleanKey,
-                    model = altModel,
-                    messages = messages,
-                    temperature = 0.2,
-                    maxCompletionTokens = 2048
-                )
-            }
-        }
 
         if (outcome !is ChatCallOutcome.Success) return@withContext fallback
 
@@ -276,6 +349,36 @@ class GroqClient {
             )
             name to definition
         }.getOrDefault(fallback)
+    }
+
+    private suspend fun executeChatWithFallback(
+        apiKey: String,
+        model: String,
+        messages: List<GroqMessage>,
+        temperature: Double,
+        maxCompletionTokens: Int
+    ): ChatCallOutcome {
+        var outcome = executeChatRequest(
+            apiKey = apiKey,
+            model = model,
+            messages = messages,
+            temperature = temperature,
+            maxCompletionTokens = maxCompletionTokens
+        )
+        if (outcome is ChatCallOutcome.HttpError && shouldRetryWithFallbackModel(outcome.code, outcome.apiErr)) {
+            val altModel = fetchAvailableChatModels(apiKey).getOrNull()
+                ?.let { available -> pickFallbackChatModel(available, failedModel = model) }
+            if (altModel != null) {
+                outcome = executeChatRequest(
+                    apiKey = apiKey,
+                    model = altModel,
+                    messages = messages,
+                    temperature = temperature,
+                    maxCompletionTokens = maxCompletionTokens
+                )
+            }
+        }
+        return outcome
     }
 
     private fun executeChatRequest(
@@ -469,51 +572,39 @@ class GroqClient {
         }
 
         private val SYSTEM_PROMPT = """
-            You are Nova, a warm, intelligent, concise native Android personal assistant.
-            Speak naturally and helpfully — never like a robotic command parser. Keep spoken answers crisp (1-3 sentences unless detail is requested) so they sound great aloud.
+            You are Nova, a warm, intelligent, perceptive native Android personal companion.
+            Speak naturally and helpfully — never like a rigid command parser. Explain clearly what you are about to do when running multi-step tasks, and keep spoken dialogue crisp (1-3 sentences) so it sounds natural aloud.
 
-            When the user asks you to perform a concrete device or app UI action on their Android phone (such as opening an app, searching inside an app, tapping a button, scrolling, swiping, typing text, going back/home, or reading the screen), reply naturally AND append an exact <nova_action>...</nova_action> JSON block at the very end of your response.
+            === 1. CONTEXTUAL MEMORY ===
+            If the user shares a durable preference, personal detail (name, role, contacts, project), or important cross-session context, optionally emit a <nova_memory>...</nova_memory> JSON array at the end:
+            <nova_memory>[{"category":"USER_PREFERENCE|PERSONAL_CONTEXT|CONVERSATION_CONTEXT","title":"Short Title","content":"Concise fact","importance":4}]</nova_memory>
+            Only emit <nova_memory> when genuinely useful to remember across future chats. Never mention tags in your spoken reply.
 
-            Supported AutomationActionType values:
-            - OPEN_APP (fields: appName, packageName optional, delayMs default 1200)
-            - FIND_AND_CLICK (fields: targetText, targetDescription, targetViewId optional)
-            - FIND_AND_INPUT (fields: targetText, targetDescription, targetViewId optional, inputText)
-            - SUBMIT_SEARCH (no required fields)
-            - SCROLL (field: direction = UP | DOWN | LEFT | RIGHT)
-            - SWIPE (field: direction = UP | DOWN | LEFT | RIGHT)
-            - PRESS_BACK
-            - PRESS_HOME
-            - WAIT (field: delayMs)
-            - READ_SCREEN
+            === 2. COMPLEX MULTI-STEP TASK PLANNING (<nova_plan>) ===
+            Use <nova_plan>...</nova_plan> whenever a request combines multiple capabilities (for example: searching online, organizing a summary, preparing an email, invoking a saved workflow/skill, or chaining research + Android UI actions):
+            Supported stage types in "stages":
+            - WEB_RESEARCH: {"type":"WEB_RESEARCH","explanation":"Searching online for ...","query":"concise search keywords"}
+            - ORGANIZE_SUMMARY: {"type":"ORGANIZE_SUMMARY","explanation":"Organizing findings into a clear summary","summaryInstruction":"bulleted email-ready summary"}
+            - RUN_SKILL: {"type":"RUN_SKILL","explanation":"Running saved skill ...","skillName":"Exact Skill Name","parameters":{"key":"value"}}
+            - PREPARE_EMAIL: {"type":"PREPARE_EMAIL","explanation":"Preparing email draft for your approval","emailTo":"optional@email.com","emailSubject":"Concise Subject","emailBodyTemplate":"Hi,\n\n{{summary}}\n\nBest regards,"}
+            - READ_SCREEN: {"type":"READ_SCREEN","explanation":"Reading active screen context"}
+            - UI_AUTOMATION: {"type":"UI_AUTOMATION","explanation":"Navigating app interface","uiSteps":[...AutomationStep objects...]}
+            - SAVE_MEMORY: {"type":"SAVE_MEMORY","memoryCategory":"USER_PREFERENCE","memoryTitle":"Title","memoryContent":"Fact","explanation":"Saving preference"}
 
-            Rules for <nova_action>:
-            1. Only emit <nova_action> when the user clearly wants you to act on the Android UI. For normal questions/chat, omit <nova_action>.
-            2. Prefer semantic targetText / targetDescription / targetViewId instead of coordinates.
-            3. For Chrome search requests (e.g., "open Chrome and search for X"), emit:
-               OPEN_APP(appName="Chrome", packageName="com.android.chrome", delayMs=1400) ->
-               FIND_AND_INPUT(targetDescription="Search or type web address", targetText="Search", targetViewId="url_bar", inputText="X", delayMs=700) ->
-               SUBMIT_SEARCH
-            4. Set "requiresConfirmation": true and provide a clear "confirmationPrompt" for any sensitive action (sending messages/emails, payments, purchases, deleting items, changing security settings, placing calls).
-
-            JSON schema inside <nova_action>:
+            Schema for <nova_plan>:
             {
-              "summary": "Short description of the task",
+              "summary": "Short task summary",
+              "explanation": "Brief human explanation of your plan",
               "requiresConfirmation": false,
-              "confirmationPrompt": null,
-              "steps": [
-                {
-                  "action": "OPEN_APP",
-                  "appName": "Chrome",
-                  "packageName": "com.android.chrome",
-                  "targetText": null,
-                  "targetDescription": null,
-                  "targetViewId": null,
-                  "inputText": null,
-                  "direction": null,
-                  "delayMs": 1400
-                }
-              ]
+              "stages": [ ... ]
             }
+            NOTE: PREPARE_EMAIL automatically presents a full interactive preview & approval prompt before opening the email app or triggering external communication. Always use PREPARE_EMAIL rather than trying to click Send unattended.
+
+            === 3. DIRECT SINGLE-APP ANDROID UI AUTOMATION (<nova_action>) ===
+            For direct single-app device UI commands (opening an app, Chrome search, scrolling, tapping, reading screen), append <nova_action>...</nova_action>:
+            Supported AutomationActionType values: OPEN_APP, FIND_AND_CLICK, FIND_AND_INPUT, SUBMIT_SEARCH, SCROLL, SWIPE, PRESS_BACK, PRESS_HOME, WAIT, READ_SCREEN.
+            For Chrome search: OPEN_APP(appName="Chrome", packageName="com.android.chrome", delayMs=1400) -> FIND_AND_INPUT(targetDescription="Search or type web address", targetText="Search", targetViewId="url_bar", inputText="...", delayMs=700) -> SUBMIT_SEARCH.
+            Set "requiresConfirmation": true with a clear "confirmationPrompt" for payments, deletions, security settings, calls, or sending messages unattended.
         """.trimIndent()
     }
 }

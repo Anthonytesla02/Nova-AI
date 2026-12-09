@@ -1,6 +1,8 @@
 package com.nova.assistant
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.ui.geometry.Offset
 import com.nova.assistant.accessibility.AssistanceResolution
 import com.nova.assistant.accessibility.AutomationExecutor
@@ -9,7 +11,9 @@ import com.nova.assistant.accessibility.NovaAccessibilityService
 import com.nova.assistant.accessibility.WorkflowEngine
 import com.nova.assistant.ai.GroqClient
 import com.nova.assistant.ai.GroqResult
+import com.nova.assistant.ai.WebResearchTool
 import com.nova.assistant.data.local.ConversationEntity
+import com.nova.assistant.data.local.MemoryEntity
 import com.nova.assistant.data.local.MessageEntity
 import com.nova.assistant.data.local.NovaDatabase
 import com.nova.assistant.data.local.SkillEntity
@@ -18,25 +22,35 @@ import com.nova.assistant.data.local.TaskHistoryEntity
 import com.nova.assistant.data.preferences.NovaSettings
 import com.nova.assistant.data.preferences.SecureKeyStore
 import com.nova.assistant.data.preferences.SettingsRepository
+import com.nova.assistant.domain.AutomationActionType
 import com.nova.assistant.domain.AutomationPlan
+import com.nova.assistant.domain.AutomationStep
 import com.nova.assistant.domain.AvatarCueType
 import com.nova.assistant.domain.AvatarScreenCue
 import com.nova.assistant.domain.DemonstratedInteraction
 import com.nova.assistant.domain.DemonstrationRecordingState
 import com.nova.assistant.domain.LiveWorkflowProgress
+import com.nova.assistant.domain.MemoryCategory
+import com.nova.assistant.domain.MemoryContextBuilder
+import com.nova.assistant.domain.MemorySignal
 import com.nova.assistant.domain.MessageRole
 import com.nova.assistant.domain.NovaAvatarState
 import com.nova.assistant.domain.OfflineCommandRouter
 import com.nova.assistant.domain.OfflineSpeechStatus
 import com.nova.assistant.domain.PendingConfirmationTask
+import com.nova.assistant.domain.PendingExternalAction
 import com.nova.assistant.domain.PendingSkillParameterPrompt
 import com.nova.assistant.domain.PermissionSnapshot
 import com.nova.assistant.domain.SkillMatcher
 import com.nova.assistant.domain.TaskExecutionStatus
+import com.nova.assistant.domain.TaskPlan
+import com.nova.assistant.domain.TaskStage
+import com.nova.assistant.domain.TaskStageType
 import com.nova.assistant.domain.UserAssistancePrompt
 import com.nova.assistant.domain.WorkflowDefinition
 import com.nova.assistant.domain.WorkflowExecutionState
 import com.nova.assistant.domain.WorkflowSerializer
+import com.nova.assistant.domain.WorkflowStep
 import com.nova.assistant.util.NetworkMonitor
 import com.nova.assistant.util.PermissionHelper
 import com.nova.assistant.voice.NovaSpeechRecognizer
@@ -66,6 +80,7 @@ class NovaCoordinator(
     val speechRecognizer: NovaSpeechRecognizer,
     val textToSpeech: NovaTextToSpeech,
     private val groqClient: GroqClient,
+    private val webResearchTool: WebResearchTool = WebResearchTool(),
     private val automationExecutor: AutomationExecutor,
     val demonstrationRecorder: DemonstrationRecorder,
     val workflowEngine: WorkflowEngine
@@ -77,6 +92,7 @@ class NovaCoordinator(
     private val taskHistoryDao = database.taskHistoryDao()
     private val skillDao = database.skillDao()
     private val skillExecutionLogDao = database.skillExecutionLogDao()
+    private val memoryDao = database.memoryDao()
 
     private val _activeConversationId = MutableStateFlow(-1L)
     val activeConversationId: StateFlow<Long> = _activeConversationId.asStateFlow()
@@ -168,6 +184,16 @@ class NovaCoordinator(
             started = SharingStarted.Eagerly,
             initialValue = emptyList()
         )
+
+    val memories: StateFlow<List<MemoryEntity>> =
+        memoryDao.observeAllMemories().stateIn(
+            scope = scope,
+            started = SharingStarted.Eagerly,
+            initialValue = emptyList()
+        )
+
+    private val _pendingExternalAction = MutableStateFlow<PendingExternalAction?>(null)
+    val pendingExternalAction: StateFlow<PendingExternalAction?> = _pendingExternalAction.asStateFlow()
 
     val demonstrationState: StateFlow<DemonstrationRecordingState> =
         demonstrationRecorder.recordingState
@@ -422,10 +448,13 @@ class NovaCoordinator(
                 val online = networkMonitor.checkCurrentlyOnline()
                 val currentSettings = settingsRepository.settingsFlow.first()
 
-                // Phase 2: Check whether user is invoking a saved skill by natural language
+                // Phase 2 & 3: Direct skill match ONLY when it is not a broader multi-step planning request
                 val savedSkills = skillDao.getAllSkillsSnapshot()
                 val skillMatch = SkillMatcher.findBestMatch(text, savedSkills)
-                if (skillMatch != null && (SkillMatcher.hasRunSkillIntent(text) || skillMatch.score >= 85)) {
+                if (skillMatch != null &&
+                    (SkillMatcher.hasRunSkillIntent(text) || skillMatch.score >= 85) &&
+                    !looksLikeMultiStepPlanRequest(text)
+                ) {
                     val def = WorkflowSerializer.decodeDefinition(skillMatch.skill.workflowJson)
                     val ack = "Found your \"${skillMatch.skill.name}\" skill (${def.steps.size} steps)."
                     recordAssistantReply(convId, ack, isOffline = !online, actionSummary = "Skill: ${skillMatch.skill.name}")
@@ -463,6 +492,7 @@ class NovaCoordinator(
                     .reversed()
                     .dropLast(1)
                 val screenContext = NovaAccessibilityService.instance?.inspectActiveScreenSummary()
+                val memoryContext = buildMemoryPromptSnapshot()
 
                 when (
                     val result = groqClient.generateReply(
@@ -470,7 +500,8 @@ class NovaCoordinator(
                         model = currentSettings.groqModel,
                         history = recentHistory,
                         userInput = text,
-                        activeScreenSummary = screenContext
+                        activeScreenSummary = screenContext,
+                        memoryContext = memoryContext
                     )
                 ) {
                     is GroqResult.Success -> {
@@ -478,16 +509,24 @@ class NovaCoordinator(
                             settingsRepository.setGroqModel(result.resolvedModel)
                         }
                         val reply = result.reply
+                        reply.memorySignals.forEach { signal ->
+                            persistMemorySignal(signal)
+                        }
+
                         recordAssistantReply(
                             conversationId = convId,
                             text = reply.spokenAndDisplayText,
                             isOffline = false,
-                            actionSummary = reply.automationPlan?.summary
+                            actionSummary = reply.taskPlan?.summary ?: reply.automationPlan?.summary
                         )
                         speakIfEnabled(reply.spokenAndDisplayText, currentSettings)
 
-                        reply.automationPlan?.let { plan ->
-                            handleAutomationPlan(convId, text, plan, currentSettings)
+                        if (reply.taskPlan != null) {
+                            handleTaskPlan(convId, text, reply.taskPlan, currentSettings)
+                        } else {
+                            reply.automationPlan?.let { plan ->
+                                handleAutomationPlan(convId, text, plan, currentSettings)
+                            }
                         }
                     }
 
@@ -513,12 +552,23 @@ class NovaCoordinator(
         scope.launch {
             val convId = ensureActiveConversation()
             val currentSettings = settingsRepository.settingsFlow.first()
-            runAutomationSteps(
-                conversationId = convId,
-                taskId = pending.taskId,
-                plan = pending.plan,
-                settings = currentSettings
-            )
+            val pendingTaskPlan = pending.taskPlan
+            if (pendingTaskPlan != null) {
+                runTaskPlanStages(
+                    conversationId = convId,
+                    taskId = pending.taskId,
+                    originalInstruction = pending.originalInstruction,
+                    plan = pendingTaskPlan,
+                    settings = currentSettings
+                )
+            } else {
+                runAutomationSteps(
+                    conversationId = convId,
+                    taskId = pending.taskId,
+                    plan = pending.plan,
+                    settings = currentSettings
+                )
+            }
         }
     }
 
@@ -535,6 +585,90 @@ class NovaCoordinator(
                 feedbackMessage = "Cancelled by user before execution."
             )
             val msg = "Okay, I cancelled \"${pending.plan.summary}\"."
+            recordAssistantReply(convId, msg, isOffline = false, actionSummary = null)
+            speakIfEnabled(msg, currentSettings)
+        }
+    }
+
+    fun approveAndLaunchEmailDraft(recipient: String, subject: String, body: String) {
+        val pending = _pendingExternalAction.value ?: return
+        _pendingExternalAction.value = null
+        scope.launch {
+            val convId = ensureActiveConversation()
+            val currentSettings = settingsRepository.settingsFlow.first()
+
+            val mailUri = Uri.parse(
+                "mailto:${Uri.encode(recipient)}?subject=${Uri.encode(subject)}&body=${Uri.encode(body)}"
+            )
+            val sendToIntent = Intent(Intent.ACTION_SENDTO, mailUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val fallbackChooser = Intent(Intent.ACTION_SEND).apply {
+                type = "message/rfc822"
+                if (recipient.isNotBlank()) putExtra(Intent.EXTRA_EMAIL, arrayOf(recipient))
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                putExtra(Intent.EXTRA_TEXT, body)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+
+            val launched = runCatching {
+                context.startActivity(sendToIntent)
+                true
+            }.recoverCatching {
+                val chooser = Intent.createChooser(fallbackChooser, "Open Email Draft").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(chooser)
+                true
+            }.getOrElse { false }
+
+            val feedback = if (launched) {
+                recordFrequentAppUsage("Email", null)
+                recordPreviousTaskMemory(pending.title, "Prepared email draft \"$subject\"")
+                taskHistoryDao.updateTaskStatus(
+                    id = pending.taskId,
+                    status = TaskExecutionStatus.COMPLETED.name,
+                    stepsExecuted = 1,
+                    feedbackMessage = "Opened email composer draft: \"$subject\"."
+                )
+                "Opened your email app with the prepared draft \"$subject\"."
+            } else {
+                taskHistoryDao.updateTaskStatus(
+                    id = pending.taskId,
+                    status = TaskExecutionStatus.FAILED.name,
+                    stepsExecuted = 0,
+                    feedbackMessage = "No email app handled the draft intent."
+                )
+                "No email app was found on this device to open the draft. Your organized summary is saved above in chat."
+            }
+
+            messageDao.insertMessage(
+                MessageEntity(
+                    conversationId = convId,
+                    role = MessageRole.SYSTEM.name,
+                    content = feedback,
+                    isOfflineResponse = false,
+                    actionSummary = if (launched) "Email draft opened" else "Email app unavailable",
+                    timestamp = System.currentTimeMillis()
+                )
+            )
+            speakIfEnabled(feedback, currentSettings)
+        }
+    }
+
+    fun cancelExternalAction() {
+        val pending = _pendingExternalAction.value ?: return
+        _pendingExternalAction.value = null
+        scope.launch {
+            val convId = ensureActiveConversation()
+            val currentSettings = settingsRepository.settingsFlow.first()
+            taskHistoryDao.updateTaskStatus(
+                id = pending.taskId,
+                status = TaskExecutionStatus.CANCELLED.name,
+                stepsExecuted = 0,
+                feedbackMessage = "External action cancelled by user."
+            )
+            val msg = "Cancelled preparing that external email."
             recordAssistantReply(convId, msg, isOffline = false, actionSummary = null)
             speakIfEnabled(msg, currentSettings)
         }
@@ -627,10 +761,176 @@ class NovaCoordinator(
                 updatedAt = now
             )
             val id = skillDao.insertSkill(entity)
+            syncWorkflowMemory(cleanName, description.trim().ifEmpty { definition.purpose })
             _synthesizedDraft.value = null
             demonstrationRecorder.cancelRecording()
             onSaved(id)
         }
+    }
+
+    // --- Phase 3: Contextual Memory CRUD & Auto-Learning ---
+
+    fun addOrUpdateMemory(
+        existingId: Long?,
+        category: MemoryCategory,
+        title: String,
+        content: String,
+        importance: Int = 3,
+        source: String = "USER"
+    ) {
+        val cleanTitle = title.trim()
+        val cleanContent = content.trim()
+        if (cleanTitle.isEmpty() || cleanContent.isEmpty()) return
+
+        scope.launch {
+            val now = System.currentTimeMillis()
+            val clampedImportance = importance.coerceIn(1, 5)
+            if (existingId != null && existingId > 0L) {
+                val all = memoryDao.getAllMemoriesSnapshot()
+                val existing = all.firstOrNull { it.id == existingId }
+                if (existing != null) {
+                    memoryDao.updateMemory(
+                        existing.copy(
+                            category = category.name,
+                            title = cleanTitle,
+                            content = cleanContent,
+                            importance = clampedImportance,
+                            source = source,
+                            updatedAt = now
+                        )
+                    )
+                    return@launch
+                }
+            }
+            upsertMemoryInternal(category, cleanTitle, cleanContent, clampedImportance, source)
+        }
+    }
+
+    fun deleteMemory(id: Long) {
+        scope.launch {
+            memoryDao.deleteMemory(id)
+        }
+    }
+
+    fun clearMemoryCategory(category: MemoryCategory) {
+        scope.launch {
+            memoryDao.clearCategory(category.name)
+        }
+    }
+
+    private suspend fun upsertMemoryInternal(
+        category: MemoryCategory,
+        title: String,
+        content: String,
+        importance: Int,
+        source: String
+    ) {
+        val now = System.currentTimeMillis()
+        val existing = memoryDao.findByCategoryAndTitle(category.name, title)
+        if (existing != null) {
+            memoryDao.updateMemory(
+                existing.copy(
+                    content = content,
+                    importance = maxOf(existing.importance, importance).coerceIn(1, 5),
+                    usageCount = existing.usageCount + 1,
+                    updatedAt = now
+                )
+            )
+        } else {
+            memoryDao.insertMemory(
+                MemoryEntity(
+                    category = category.name,
+                    title = title,
+                    content = content,
+                    source = source,
+                    importance = importance.coerceIn(1, 5),
+                    usageCount = 1,
+                    createdAt = now,
+                    updatedAt = now
+                )
+            )
+        }
+    }
+
+    private suspend fun persistMemorySignal(signal: MemorySignal) {
+        val cat = MemoryCategory.fromRaw(signal.category)
+        val cleanTitle = signal.title.trim().take(60)
+        val cleanContent = signal.content.trim().take(280)
+        if (cleanTitle.isEmpty() || cleanContent.isEmpty()) return
+        upsertMemoryInternal(cat, cleanTitle, cleanContent, signal.importance, source = "AUTO")
+    }
+
+    private suspend fun recordFrequentAppUsage(appName: String?, packageName: String?) {
+        val label = appName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: packageName?.substringAfterLast('.')?.replaceFirstChar { it.uppercase() }
+            ?: return
+        val existing = memoryDao.findByCategoryAndTitle(MemoryCategory.FREQUENT_APP.name, label)
+        val now = System.currentTimeMillis()
+        if (existing != null) {
+            val nextCount = existing.usageCount + 1
+            memoryDao.updateMemory(
+                existing.copy(
+                    content = "Opened or automated $nextCount time(s)${packageName?.let { " ($it)" }.orEmpty()}.",
+                    usageCount = nextCount,
+                    updatedAt = now
+                )
+            )
+        } else {
+            memoryDao.insertMemory(
+                MemoryEntity(
+                    category = MemoryCategory.FREQUENT_APP.name,
+                    title = label,
+                    content = "Opened or automated 1 time(s)${packageName?.let { " ($it)" }.orEmpty()}.",
+                    source = "AUTO",
+                    importance = 3,
+                    usageCount = 1,
+                    createdAt = now,
+                    updatedAt = now
+                )
+            )
+        }
+    }
+
+    private suspend fun recordPreviousTaskMemory(summary: String, detail: String) {
+        val cleanTitle = summary.trim().take(64).ifEmpty { return }
+        val cleanDetail = detail.trim().take(220).ifEmpty { cleanTitle }
+        upsertMemoryInternal(
+            category = MemoryCategory.PREVIOUS_TASK,
+            title = cleanTitle,
+            content = cleanDetail,
+            importance = 3,
+            source = "AUTO"
+        )
+    }
+
+    private suspend fun syncWorkflowMemory(skillName: String, description: String) {
+        val cleanName = skillName.trim().take(60).ifEmpty { return }
+        val cleanDesc = description.trim().ifEmpty { "Saved reusable workflow." }
+        upsertMemoryInternal(
+            category = MemoryCategory.SAVED_WORKFLOW,
+            title = cleanName,
+            content = cleanDesc,
+            importance = 4,
+            source = "AUTO"
+        )
+    }
+
+    private suspend fun buildMemoryPromptSnapshot(): String {
+        val allMemories = memoryDao.getAllMemoriesSnapshot()
+        val allSkills = skillDao.getAllSkillsSnapshot()
+        val recentTasks = taskHistoryDao.observeRecentTasks().first()
+        return MemoryContextBuilder.formatMemoryPromptContext(
+            memories = allMemories,
+            skills = allSkills,
+            recentTasks = recentTasks
+        )
+    }
+
+    private fun looksLikeMultiStepPlanRequest(text: String): Boolean {
+        val lower = text.lowercase()
+        val connectors = listOf(" and then ", " then ", " summarize", " summary", " email", " online", " research", " organize", " draft ")
+        return connectors.count { lower.contains(it) } >= 2 ||
+            (lower.contains("email") && (lower.contains("online") || lower.contains("search") || lower.contains("summar")))
     }
 
     // --- Phase 2: Skills Library CRUD & Execution ---
@@ -680,6 +980,7 @@ class NovaCoordinator(
                     )
                 )
             }
+            syncWorkflowMemory(cleanName, normalizedDef.purpose)
             onSaved()
         }
     }
@@ -796,6 +1097,9 @@ class NovaCoordinator(
                 workflowName = skill.name,
                 definition = definition,
                 parameterValues = paramValues,
+                onAdaptFailedStep = { step, failureReason, screenSummary ->
+                    adaptWorkflowStepWithAi(step, failureReason, screenSummary, currentSettings)
+                },
                 onRequestUserAssistance = { stepIndex, totalSteps, reason, screenSummary ->
                     _userAssistancePrompt.value = UserAssistancePrompt(
                         skillId = skill.id,
@@ -811,6 +1115,10 @@ class NovaCoordinator(
                     )
                 }
             )
+
+            definition.steps
+                .filter { it.action == AutomationActionType.OPEN_APP }
+                .forEach { step -> recordFrequentAppUsage(step.appName, step.packageName) }
 
             val finishedAt = System.currentTimeMillis()
             val finalStatus = result.finalState.name
@@ -830,6 +1138,10 @@ class NovaCoordinator(
                 )
             )
 
+            if (result.finalState == WorkflowExecutionState.COMPLETED) {
+                recordPreviousTaskMemory(skill.name, result.summaryMessage)
+            }
+
             val role = if (result.finalState == WorkflowExecutionState.COMPLETED) {
                 MessageRole.SYSTEM
             } else {
@@ -847,6 +1159,53 @@ class NovaCoordinator(
             )
             speakIfEnabled(result.summaryMessage, currentSettings)
         }
+    }
+
+    private suspend fun adaptWorkflowStepWithAi(
+        step: WorkflowStep,
+        failureReason: String,
+        screenSummary: String?,
+        currentSettings: NovaSettings
+    ): List<AutomationStep>? {
+        if (!networkMonitor.checkCurrentlyOnline() || screenSummary.isNullOrBlank()) return null
+        val apiKey = secureKeyStore.getEffectiveGroqApiKey()
+        if (apiKey.isBlank()) return null
+        val asAutomation = AutomationStep(
+            action = step.action,
+            appName = step.appName,
+            packageName = step.packageName,
+            targetText = step.targetText,
+            targetDescription = step.targetDescription,
+            targetViewId = step.targetViewId,
+            inputText = step.inputText,
+            direction = step.direction,
+            delayMs = step.delayMs
+        )
+        return groqClient.adaptFailedUiStep(
+            apiKey = apiKey,
+            model = currentSettings.groqModel,
+            failedStep = asAutomation,
+            failureReason = failureReason,
+            activeScreenSummary = screenSummary
+        )
+    }
+
+    private suspend fun adaptAutomationStepWithAi(
+        step: AutomationStep,
+        failureReason: String,
+        screenSummary: String?,
+        currentSettings: NovaSettings
+    ): List<AutomationStep>? {
+        if (!networkMonitor.checkCurrentlyOnline() || screenSummary.isNullOrBlank()) return null
+        val apiKey = secureKeyStore.getEffectiveGroqApiKey()
+        if (apiKey.isBlank()) return null
+        return groqClient.adaptFailedUiStep(
+            apiKey = apiKey,
+            model = currentSettings.groqModel,
+            failedStep = step,
+            failureReason = failureReason,
+            activeScreenSummary = screenSummary
+        )
     }
 
     private suspend fun handleOfflineTurn(
@@ -871,6 +1230,343 @@ class NovaCoordinator(
             recordAssistantReply(convId, offlineMsg, isOffline = true, actionSummary = null)
             speakIfEnabled(offlineMsg, currentSettings)
         }
+    }
+
+    private suspend fun handleTaskPlan(
+        conversationId: Long,
+        instruction: String,
+        plan: TaskPlan,
+        settings: NovaSettings
+    ) {
+        val taskId = taskHistoryDao.insertTask(
+            TaskHistoryEntity(
+                instruction = instruction,
+                planSummary = plan.summary,
+                status = if (plan.requiresConfirmation) {
+                    TaskExecutionStatus.PENDING_CONFIRMATION.name
+                } else {
+                    TaskExecutionStatus.RUNNING.name
+                },
+                stepsExecuted = 0,
+                totalSteps = plan.stages.size,
+                feedbackMessage = if (plan.requiresConfirmation) {
+                    "Awaiting user confirmation."
+                } else {
+                    plan.explanation.ifBlank { "Starting multi-stage plan..." }
+                },
+                createdAt = System.currentTimeMillis()
+            )
+        )
+
+        if (plan.requiresConfirmation) {
+            val reason = plan.confirmationPrompt
+                ?: "Please confirm before Nova runs: ${plan.summary}"
+            _pendingConfirmation.value = PendingConfirmationTask(
+                taskId = taskId,
+                originalInstruction = instruction,
+                plan = AutomationPlan(summary = plan.summary, requiresConfirmation = true, confirmationPrompt = reason),
+                reason = reason,
+                taskPlan = plan
+            )
+            return
+        }
+
+        runTaskPlanStages(conversationId, taskId, instruction, plan, settings)
+    }
+
+    private suspend fun runTaskPlanStages(
+        conversationId: Long,
+        taskId: Long,
+        originalInstruction: String,
+        plan: TaskPlan,
+        settings: NovaSettings
+    ) {
+        val total = plan.stages.size
+        var completed = 0
+        val contextVars = mutableMapOf<String, String>()
+
+        for ((index, stage) in plan.stages.withIndex()) {
+            val explanation = stage.explanation.ifBlank { stage.type.name.replace('_', ' ').lowercase() }
+            _executionProgress.value = "Stage ${index + 1}/$total: $explanation"
+            taskHistoryDao.updateTaskStatus(
+                id = taskId,
+                status = TaskExecutionStatus.RUNNING.name,
+                stepsExecuted = completed,
+                feedbackMessage = "Stage ${index + 1}/$total: $explanation"
+            )
+
+            when (stage.type) {
+                TaskStageType.WEB_RESEARCH -> {
+                    val query = resolvePlanTemplate(stage.query ?: originalInstruction, contextVars)
+                    val researchResult = webResearchTool.searchOnline(query)
+                    if (researchResult.findings.isEmpty()) {
+                        _executionProgress.value = null
+                        val failMsg = researchResult.errorMessage
+                            ?: "Couldn't retrieve online sources for \"$query\"."
+                        failTaskPlan(conversationId, taskId, completed, failMsg, settings)
+                        return
+                    }
+                    contextVars["research_findings"] = researchResult.combinedContext
+                    contextVars["last_result"] = researchResult.combinedContext
+                    messageDao.insertMessage(
+                        MessageEntity(
+                            conversationId = conversationId,
+                            role = MessageRole.SYSTEM.name,
+                            content = "Collected ${researchResult.findings.size} online source(s) for \"$query\".",
+                            isOfflineResponse = false,
+                            actionSummary = "Web Research (${index + 1}/$total)",
+                            timestamp = System.currentTimeMillis()
+                        )
+                    )
+                    completed++
+                }
+
+                TaskStageType.ORGANIZE_SUMMARY -> {
+                    val sourceMaterial = listOfNotNull(
+                        contextVars["research_findings"]?.takeIf { it.isNotBlank() },
+                        contextVars["screen_text"]?.takeIf { it.isNotBlank() },
+                        contextVars["last_result"]?.takeIf { it.isNotBlank() }
+                    ).distinct().joinToString("\n\n---\n\n")
+
+                    if (sourceMaterial.isBlank()) {
+                        completed++
+                        continue
+                    }
+
+                    val apiKey = secureKeyStore.getEffectiveGroqApiKey()
+                    val summaryOutcome = if (apiKey.isNotBlank() && networkMonitor.checkCurrentlyOnline()) {
+                        groqClient.organizeInformation(
+                            apiKey = apiKey,
+                            model = settings.groqModel,
+                            instruction = stage.summaryInstruction ?: originalInstruction,
+                            rawSources = sourceMaterial,
+                            memoryContext = buildMemoryPromptSnapshot()
+                        )
+                    } else {
+                        Result.success(sourceMaterial.take(1600))
+                    }
+
+                    val summaryText = summaryOutcome.getOrElse { sourceMaterial.take(1600) }
+                    contextVars["summary"] = summaryText
+                    contextVars["research_summary"] = summaryText
+                    contextVars["last_result"] = summaryText
+
+                    messageDao.insertMessage(
+                        MessageEntity(
+                            conversationId = conversationId,
+                            role = MessageRole.ASSISTANT.name,
+                            content = summaryText,
+                            isOfflineResponse = false,
+                            actionSummary = "Organized Summary (${index + 1}/$total)",
+                            timestamp = System.currentTimeMillis()
+                        )
+                    )
+                    completed++
+                }
+
+                TaskStageType.READ_SCREEN -> {
+                    val screen = NovaAccessibilityService.instance?.inspectActiveScreenSummary(maxItems = 24)
+                    if (screen.isNullOrBlank()) {
+                        _executionProgress.value = null
+                        failTaskPlan(
+                            conversationId,
+                            taskId,
+                            completed,
+                            "Unable to inspect active screen because Nova Accessibility Service isn't active.",
+                            settings
+                        )
+                        return
+                    }
+                    contextVars["screen_text"] = screen
+                    contextVars["last_result"] = screen
+                    completed++
+                }
+
+                TaskStageType.RUN_SKILL -> {
+                    val allSkills = skillDao.getAllSkillsSnapshot()
+                    val matched = stage.skillName?.let { SkillMatcher.findBestMatch(it, allSkills)?.skill }
+                    if (matched == null) {
+                        _executionProgress.value = null
+                        failTaskPlan(
+                            conversationId,
+                            taskId,
+                            completed,
+                            "Could not find saved workflow \"${stage.skillName ?: "unknown"}\".",
+                            settings
+                        )
+                        return
+                    }
+                    val def = WorkflowSerializer.decodeDefinition(matched.workflowJson)
+                    val mergedParams = buildMap {
+                        def.parameters.forEach { p -> put(p.key, p.defaultValue) }
+                        stage.parameters.forEach { (k, v) -> put(k, resolvePlanTemplate(v, contextVars)) }
+                    }
+                    val wfResult = workflowEngine.executeWorkflow(
+                        workflowName = matched.name,
+                        definition = def,
+                        parameterValues = mergedParams,
+                        onAdaptFailedStep = { step, reason, screen ->
+                            adaptWorkflowStepWithAi(step, reason, screen, settings)
+                        },
+                        onRequestUserAssistance = { sIdx, sTotal, reason, screen ->
+                            _userAssistancePrompt.value = UserAssistancePrompt(
+                                skillId = matched.id,
+                                workflowName = matched.name,
+                                stepIndex = sIdx,
+                                totalSteps = sTotal,
+                                failureReason = reason,
+                                currentScreenSummary = screen
+                            )
+                        }
+                    )
+                    if (wfResult.finalState != WorkflowExecutionState.COMPLETED) {
+                        _executionProgress.value = null
+                        failTaskPlan(conversationId, taskId, completed, wfResult.summaryMessage, settings)
+                        return
+                    }
+                    contextVars["last_result"] = wfResult.summaryMessage
+                    completed++
+                }
+
+                TaskStageType.UI_AUTOMATION -> {
+                    val resolvedSteps = stage.uiSteps.map { step ->
+                        step.copy(inputText = step.inputText?.let { resolvePlanTemplate(it, contextVars) })
+                    }
+                    resolvedSteps
+                        .filter { it.action == AutomationActionType.OPEN_APP }
+                        .forEach { recordFrequentAppUsage(it.appName, it.packageName) }
+
+                    val execResult = automationExecutor.executePlan(
+                        plan = AutomationPlan(summary = stage.explanation.ifBlank { plan.summary }, steps = resolvedSteps),
+                        onStepProgress = { sIdx, sTotal, desc ->
+                            _executionProgress.value = "Stage ${index + 1}/$total • Step $sIdx/$sTotal: $desc"
+                        },
+                        onAdaptFailedStep = { step, reason, screen ->
+                            adaptAutomationStepWithAi(step, reason, screen, settings)
+                        }
+                    )
+                    if (!execResult.success) {
+                        _executionProgress.value = null
+                        failTaskPlan(conversationId, taskId, completed, execResult.message, settings)
+                        return
+                    }
+                    execResult.screenSummary?.let {
+                        contextVars["screen_text"] = it
+                        contextVars["last_result"] = it
+                    }
+                    completed++
+                }
+
+                TaskStageType.SAVE_MEMORY -> {
+                    persistMemorySignal(
+                        MemorySignal(
+                            category = stage.memoryCategory ?: MemoryCategory.CONVERSATION_CONTEXT.name,
+                            title = stage.memoryTitle ?: plan.summary,
+                            content = resolvePlanTemplate(
+                                stage.memoryContent ?: contextVars["summary"] ?: contextVars["last_result"].orEmpty(),
+                                contextVars
+                            ),
+                            importance = 4
+                        )
+                    )
+                    completed++
+                }
+
+                TaskStageType.PREPARE_EMAIL -> {
+                    _executionProgress.value = null
+                    val subject = resolvePlanTemplate(
+                        stage.emailSubject ?: "Summary: ${plan.summary}",
+                        contextVars
+                    )
+                    val fallbackBody = contextVars["summary"] ?: contextVars["last_result"] ?: plan.summary
+                    val rawBody = stage.emailBodyTemplate?.takeIf { it.isNotBlank() }?.let { tpl ->
+                        val resolved = resolvePlanTemplate(tpl, contextVars)
+                        if (resolved == tpl && contextVars["summary"] != null) {
+                            "$resolved\n\n${contextVars["summary"]}"
+                        } else {
+                            resolved
+                        }
+                    } ?: fallbackBody
+
+                    taskHistoryDao.updateTaskStatus(
+                        id = taskId,
+                        status = TaskExecutionStatus.PENDING_CONFIRMATION.name,
+                        stepsExecuted = completed,
+                        feedbackMessage = "Prepared email draft \"$subject\" — waiting for user approval."
+                    )
+
+                    _pendingExternalAction.value = PendingExternalAction(
+                        taskId = taskId,
+                        title = "Approve Prepared Email",
+                        recipient = stage.emailTo.orEmpty(),
+                        subject = subject,
+                        body = rawBody,
+                        reason = "Review or edit the recipient, subject, and summary below before Nova opens your email app."
+                    )
+
+                    speakIfEnabled(
+                        "I've organized the results and prepared your email draft. Please review and approve it before sending.",
+                        settings
+                    )
+                    return
+                }
+            }
+        }
+
+        _executionProgress.value = null
+        val finalMsg = "Completed multi-step task: ${plan.summary}."
+        taskHistoryDao.updateTaskStatus(
+            id = taskId,
+            status = TaskExecutionStatus.COMPLETED.name,
+            stepsExecuted = completed,
+            feedbackMessage = finalMsg
+        )
+        recordPreviousTaskMemory(plan.summary, contextVars["summary"]?.take(180) ?: finalMsg)
+        messageDao.insertMessage(
+            MessageEntity(
+                conversationId = conversationId,
+                role = MessageRole.SYSTEM.name,
+                content = finalMsg,
+                isOfflineResponse = false,
+                actionSummary = "Plan completed ($completed/$total)",
+                timestamp = System.currentTimeMillis()
+            )
+        )
+        speakIfEnabled(finalMsg, settings)
+    }
+
+    private suspend fun failTaskPlan(
+        conversationId: Long,
+        taskId: Long,
+        completed: Int,
+        reason: String,
+        settings: NovaSettings
+    ) {
+        taskHistoryDao.updateTaskStatus(
+            id = taskId,
+            status = TaskExecutionStatus.FAILED.name,
+            stepsExecuted = completed,
+            feedbackMessage = reason
+        )
+        messageDao.insertMessage(
+            MessageEntity(
+                conversationId = conversationId,
+                role = MessageRole.ASSISTANT.name,
+                content = reason,
+                isOfflineResponse = !isOnline.value,
+                actionSummary = "Task needs attention",
+                timestamp = System.currentTimeMillis()
+            )
+        )
+        speakIfEnabled(reason, settings)
+    }
+
+    private fun resolvePlanTemplate(template: String, vars: Map<String, String>): String {
+        var result = template
+        vars.forEach { (k, v) ->
+            result = result.replace("{{$k}}", v)
+        }
+        return result
     }
 
     private suspend fun handleAutomationPlan(
@@ -927,9 +1623,19 @@ class NovaCoordinator(
             feedbackMessage = "Running ${plan.steps.size} step(s)..."
         )
 
-        val result = automationExecutor.executePlan(plan) { stepIndex, totalSteps, desc ->
-            _executionProgress.value = "Step $stepIndex/$totalSteps: $desc"
-        }
+        plan.steps
+            .filter { it.action == AutomationActionType.OPEN_APP }
+            .forEach { step -> recordFrequentAppUsage(step.appName, step.packageName) }
+
+        val result = automationExecutor.executePlan(
+            plan = plan,
+            onStepProgress = { stepIndex, totalSteps, desc ->
+                _executionProgress.value = "Step $stepIndex/$totalSteps: $desc"
+            },
+            onAdaptFailedStep = { step, failureReason, screenSummary ->
+                adaptAutomationStepWithAi(step, failureReason, screenSummary, settings)
+            }
+        )
         _executionProgress.value = null
 
         val status = if (result.success) {
@@ -943,6 +1649,10 @@ class NovaCoordinator(
             stepsExecuted = result.stepsExecuted,
             feedbackMessage = result.message
         )
+
+        if (result.success) {
+            recordPreviousTaskMemory(plan.summary, result.message)
+        }
 
         val feedbackRole = if (result.success) MessageRole.SYSTEM else MessageRole.ASSISTANT
         messageDao.insertMessage(

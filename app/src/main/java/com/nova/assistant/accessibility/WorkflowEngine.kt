@@ -3,6 +3,7 @@ package com.nova.assistant.accessibility
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import com.nova.assistant.domain.AutomationActionType
+import com.nova.assistant.domain.AutomationStep
 import com.nova.assistant.domain.ConditionType
 import com.nova.assistant.domain.LiveWorkflowProgress
 import com.nova.assistant.domain.ScrollDirection
@@ -83,6 +84,7 @@ class WorkflowEngine(private val context: Context) {
         workflowName: String,
         definition: WorkflowDefinition,
         parameterValues: Map<String, String>,
+        onAdaptFailedStep: (suspend (WorkflowStep, String, String?) -> List<AutomationStep>?)? = null,
         onRequestUserAssistance: (
             stepIndex: Int,
             totalSteps: Int,
@@ -185,8 +187,39 @@ class WorkflowEngine(private val context: Context) {
                 }
                 index++
             } else {
+                val screenSnapshot = NovaAccessibilityService.instance?.inspectActiveScreenSummary(maxItems = 20)
+                val adaptedOk = if (onAdaptFailedStep != null) {
+                    _liveProgress.value = LiveWorkflowProgress(
+                        workflowName = workflowName,
+                        currentStep = index + 1,
+                        totalSteps = steps.size,
+                        stepDescription = "Adapting to updated interface: $stepLabel",
+                        executionState = WorkflowExecutionState.RUNNING
+                    )
+                    val replacementSteps = onAdaptFailedStep(step, failureDetail, screenSnapshot)
+                    executeAdaptiveReplacement(replacementSteps)
+                } else {
+                    false
+                }
+
+                if (adaptedOk) {
+                    completedCount++
+                    logs += StepExecutionLogEntry(
+                        stepIndex = index + 1,
+                        actionLabel = stepLabel,
+                        status = "ADAPTED",
+                        recoveryAttempted = true,
+                        detail = "Adapted to updated app interface automatically.",
+                        durationMs = System.currentTimeMillis() - stepStart
+                    )
+                    if (step.delayMs > 0L && index < steps.lastIndex) {
+                        delay(step.delayMs.coerceIn(150L, 4500L))
+                    }
+                    index++
+                    continue
+                }
+
                 // Escalate to user assistance cleanly instead of crashing or silently failing
-                val screenSnapshot = NovaAccessibilityService.instance?.inspectActiveScreenSummary(maxItems = 14)
                 _liveProgress.value = LiveWorkflowProgress(
                     workflowName = workflowName,
                     currentStep = index + 1,
@@ -258,6 +291,32 @@ class WorkflowEngine(private val context: Context) {
         val deferred = CompletableDeferred<Unit>()
         pauseSignal = deferred
         deferred.await()
+    }
+
+    private suspend fun executeAdaptiveReplacement(steps: List<AutomationStep>?): Boolean {
+        if (steps.isNullOrEmpty()) return false
+        for (adapted in steps) {
+            if (stopRequested) return false
+            val syntheticStep = WorkflowStep(
+                id = "adapted",
+                action = adapted.action,
+                appName = adapted.appName,
+                packageName = adapted.packageName,
+                targetText = adapted.targetText,
+                targetDescription = adapted.targetDescription,
+                targetViewId = adapted.targetViewId,
+                inputText = adapted.inputText,
+                direction = adapted.direction,
+                delayMs = adapted.delayMs
+            )
+            if (!executeSingleAttempt(syntheticStep, emptyMap())) {
+                return false
+            }
+            if (adapted.delayMs > 0L) {
+                delay(adapted.delayMs.coerceIn(150L, 2500L))
+            }
+        }
+        return true
     }
 
     private suspend fun executeWithRecovery(

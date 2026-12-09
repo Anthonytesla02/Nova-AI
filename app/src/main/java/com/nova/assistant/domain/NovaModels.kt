@@ -76,14 +76,17 @@ data class AutomationPlan(
 
 data class ParsedAssistantReply(
     val spokenAndDisplayText: String,
-    val automationPlan: AutomationPlan?
+    val automationPlan: AutomationPlan?,
+    val taskPlan: TaskPlan? = null,
+    val memorySignals: List<MemorySignal> = emptyList()
 )
 
 data class PendingConfirmationTask(
     val taskId: Long,
     val originalInstruction: String,
     val plan: AutomationPlan,
-    val reason: String
+    val reason: String,
+    val taskPlan: TaskPlan? = null
 )
 
 data class PermissionSnapshot(

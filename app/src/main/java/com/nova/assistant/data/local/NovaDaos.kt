@@ -107,3 +107,33 @@ interface SkillExecutionLogDao {
     @Query("DELETE FROM skill_execution_logs")
     suspend fun clearAllLogs()
 }
+
+@Dao
+interface MemoryDao {
+    @Query("SELECT * FROM contextual_memories ORDER BY importance DESC, updatedAt DESC")
+    fun observeAllMemories(): Flow<List<MemoryEntity>>
+
+    @Query("SELECT * FROM contextual_memories ORDER BY importance DESC, updatedAt DESC")
+    suspend fun getAllMemoriesSnapshot(): List<MemoryEntity>
+
+    @Query("SELECT * FROM contextual_memories WHERE category = :category AND LOWER(title) = LOWER(:title) LIMIT 1")
+    suspend fun findByCategoryAndTitle(category: String, title: String): MemoryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMemory(memory: MemoryEntity): Long
+
+    @Update
+    suspend fun updateMemory(memory: MemoryEntity)
+
+    @Query("UPDATE contextual_memories SET usageCount = usageCount + 1, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun incrementUsage(id: Long, updatedAt: Long)
+
+    @Query("DELETE FROM contextual_memories WHERE id = :id")
+    suspend fun deleteMemory(id: Long)
+
+    @Query("DELETE FROM contextual_memories WHERE category = :category")
+    suspend fun clearCategory(category: String)
+
+    @Query("DELETE FROM contextual_memories")
+    suspend fun clearAllMemories()
+}

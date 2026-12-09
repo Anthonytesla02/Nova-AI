@@ -14,6 +14,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -34,11 +35,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.nova.assistant.domain.DemonstrationRecordingState
+import com.nova.assistant.ui.components.ExternalActionApprovalDialog
 import com.nova.assistant.ui.components.SkillConfirmationDialog
 import com.nova.assistant.ui.components.SkillParametersDialog
 import com.nova.assistant.ui.components.UserAssistanceDialog
 import com.nova.assistant.ui.screens.AssistantScreen
 import com.nova.assistant.ui.screens.HistoryScreen
+import com.nova.assistant.ui.screens.MemoryScreen
 import com.nova.assistant.ui.screens.SettingsAndPermissionsScreen
 import com.nova.assistant.ui.screens.SkillsScreen
 import com.nova.assistant.ui.theme.NovaCyan
@@ -73,6 +76,7 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
     val pendingSkillParams by coordinator.pendingSkillParams.collectAsState()
     val pendingSkillConfirmation by coordinator.pendingSkillConfirmation.collectAsState()
     val userAssistancePrompt by coordinator.userAssistancePrompt.collectAsState()
+    val pendingExternalAction by coordinator.pendingExternalAction.collectAsState()
 
     // Automatically bring user to the Skills review dialog if they stopped Demonstration Mode from the floating overlay
     LaunchedEffect(demoState) {
@@ -153,8 +157,8 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Default.History, contentDescription = "History") },
-                    label = { Text("History") },
+                    icon = { Icon(Icons.Default.Psychology, contentDescription = "Memory") },
+                    label = { Text("Memory") },
                     colors = NavigationBarItemDefaults.colors(
                         selectedIconColor = NovaCyan,
                         selectedTextColor = NovaCyan,
@@ -166,6 +170,19 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
                 NavigationBarItem(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
+                    icon = { Icon(Icons.Default.History, contentDescription = "History") },
+                    label = { Text("History") },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = NovaCyan,
+                        selectedTextColor = NovaCyan,
+                        unselectedIconColor = NovaTextSecondary,
+                        unselectedTextColor = NovaTextSecondary,
+                        indicatorColor = NovaSurfaceElevated
+                    )
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 4,
+                    onClick = { selectedTab = 4 },
                     icon = { Icon(Icons.Default.Settings, contentDescription = "Setup") },
                     label = { Text("Setup") },
                     colors = NavigationBarItemDefaults.colors(
@@ -182,7 +199,7 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
         when (selectedTab) {
             0 -> AssistantScreen(
                 coordinator = coordinator,
-                onOpenSettingsTab = { selectedTab = 3 },
+                onOpenSettingsTab = { selectedTab = 4 },
                 onRequestMicrophone = requestMic,
                 modifier = Modifier
                     .fillMaxSize()
@@ -190,12 +207,18 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
             )
             1 -> SkillsScreen(
                 coordinator = coordinator,
-                onOpenSetupTab = { selectedTab = 3 },
+                onOpenSetupTab = { selectedTab = 4 },
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
             )
-            2 -> HistoryScreen(
+            2 -> MemoryScreen(
+                coordinator = coordinator,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            )
+            3 -> HistoryScreen(
                 coordinator = coordinator,
                 onOpenAssistantTab = { selectedTab = 0 },
                 modifier = Modifier
@@ -228,6 +251,16 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
             stepCount = def.steps.size,
             onConfirm = { coordinator.confirmPendingSkillExecution() },
             onCancel = { coordinator.cancelPendingSkillExecution() }
+        )
+    }
+
+    pendingExternalAction?.let { action ->
+        ExternalActionApprovalDialog(
+            action = action,
+            onApproveEmailDraft = { recipient, subject, body ->
+                coordinator.approveAndLaunchEmailDraft(recipient, subject, body)
+            },
+            onCancel = { coordinator.cancelExternalAction() }
         )
     }
 

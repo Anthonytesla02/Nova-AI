@@ -92,3 +92,23 @@ data class SkillExecutionLogEntity(
     val startedAt: Long,
     val finishedAt: Long
 )
+
+@Entity(
+    tableName = "contextual_memories",
+    indices = [
+        Index(value = ["category"]),
+        Index(value = ["updatedAt"])
+    ]
+)
+data class MemoryEntity(
+    @PrimaryKey(autoGenerate = true)
+    val id: Long = 0L,
+    val category: String,
+    val title: String,
+    val content: String,
+    val source: String = "USER",
+    val importance: Int = 3,
+    val usageCount: Int = 1,
+    val createdAt: Long,
+    val updatedAt: Long
+)
