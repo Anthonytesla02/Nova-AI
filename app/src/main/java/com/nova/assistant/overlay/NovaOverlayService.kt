@@ -1,5 +1,6 @@
 package com.nova.assistant.overlay
 
+import android.animation.ValueAnimator
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -13,10 +14,14 @@ import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.VelocityTracker
+import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -93,22 +98,26 @@ import com.nova.assistant.ui.theme.NovaCyan
 import com.nova.assistant.ui.theme.NovaEmerald
 import com.nova.assistant.ui.theme.NovaIndigo
 import com.nova.assistant.ui.theme.NovaObsidian
-import com.nova.assistant.ui.theme.NovaSurface
 import com.nova.assistant.ui.theme.NovaSurfaceBorder
 import com.nova.assistant.ui.theme.NovaSurfaceElevated
 import com.nova.assistant.ui.theme.NovaTextPrimary
 import com.nova.assistant.ui.theme.NovaTextSecondary
 import com.nova.assistant.ui.theme.NovaTheme
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 class NovaOverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var coordinator: NovaCoordinator
+    private var rootContainer: FrameLayout? = null
     private var composeView: ComposeView? = null
     private var lifecycleOwner: OverlayLifecycleOwner? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var isExpandedState = mutableStateOf(false)
+    private var exactWindowX: Float = 40f
+    private var exactWindowY: Float = 260f
+    private var flingAnimator: ValueAnimator? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -157,6 +166,9 @@ class NovaOverlayService : Service() {
         val owner = OverlayLifecycleOwner().apply { onCreate() }
         lifecycleOwner = owner
 
+        exactWindowX = 40f
+        exactWindowY = 260f
+
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -166,12 +178,92 @@ class NovaOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 40
-            y = 260
+            x = exactWindowX.roundToInt()
+            y = exactWindowY.roundToInt()
         }
         layoutParams = params
 
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+        val container = object : FrameLayout(this) {
+            private var downRawX = 0f
+            private var downRawY = 0f
+            private var lastRawX = 0f
+            private var lastRawY = 0f
+            private var startWinX = 0f
+            private var startWinY = 0f
+            private var moved = false
+            private var tracker: VelocityTracker? = null
+
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (isExpandedState.value) {
+                    return super.dispatchTouchEvent(ev)
+                }
+
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        flingAnimator?.cancel()
+                        downRawX = ev.rawX
+                        downRawY = ev.rawY
+                        lastRawX = ev.rawX
+                        lastRawY = ev.rawY
+                        startWinX = exactWindowX
+                        startWinY = exactWindowY
+                        moved = false
+                        tracker?.recycle()
+                        tracker = VelocityTracker.obtain().apply { addMovement(ev) }
+                        return true
+                    }
+
+                    MotionEvent.ACTION_MOVE -> {
+                        tracker?.addMovement(ev)
+                        val totalDx = ev.rawX - downRawX
+                        val totalDy = ev.rawY - downRawY
+                        val stepDx = ev.rawX - lastRawX
+                        val stepDy = ev.rawY - lastRawY
+                        lastRawX = ev.rawX
+                        lastRawY = ev.rawY
+
+                        if (!moved && hypot(totalDx, totalDy) > touchSlop) {
+                            moved = true
+                        }
+                        if (moved) {
+                            setWindowPositionExact(startWinX + totalDx, startWinY + totalDy)
+                            coordinator.setOverlayDragState(
+                                dragging = true,
+                                deltaX = stepDx,
+                                deltaY = stepDy
+                            )
+                        }
+                        return true
+                    }
+
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        tracker?.addMovement(ev)
+                        coordinator.setOverlayDragState(dragging = false)
+
+                        if (!moved && ev.actionMasked == MotionEvent.ACTION_UP) {
+                            coordinator.triggerAvatarTapReaction()
+                            setExpanded(true)
+                        } else if (moved && ev.actionMasked == MotionEvent.ACTION_UP) {
+                            tracker?.computeCurrentVelocity(1000, 4200f)
+                            val vx = tracker?.xVelocity ?: 0f
+                            val vy = tracker?.yVelocity ?: 0f
+                            startFlingGlide(vx, vy)
+                        }
+
+                        tracker?.recycle()
+                        tracker = null
+                        return true
+                    }
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+        }.apply {
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        }
+
         val view = ComposeView(this).apply {
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
             setViewTreeLifecycleOwner(owner)
             setViewTreeViewModelStoreOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
@@ -181,7 +273,6 @@ class NovaOverlayService : Service() {
                     NovaOverlayContent(
                         coordinator = coordinator,
                         expanded = expanded,
-                        onToggleExpand = { setExpanded(!expanded) },
                         onMinimize = { setExpanded(false) },
                         onCloseOverlay = { stopSelf() },
                         onOpenFullApp = {
@@ -199,47 +290,100 @@ class NovaOverlayService : Service() {
             }
         }
 
+        container.addView(view)
         composeView = view
-        windowManager.addView(view, params)
+        rootContainer = container
+        windowManager.addView(container, params)
+        container.post { publishOverlayCenter() }
     }
 
     private fun setExpanded(expanded: Boolean) {
+        flingAnimator?.cancel()
         isExpandedState.value = expanded
-        val view = composeView ?: return
+        val container = rootContainer ?: return
         val params = layoutParams ?: return
 
         if (expanded) {
             params.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+            @Suppress("DEPRECATION")
             params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         } else {
             params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
         }
         runCatching {
-            windowManager.updateViewLayout(view, params)
+            windowManager.updateViewLayout(container, params)
         }
+        container.post { publishOverlayCenter() }
     }
 
     private fun moveWindowBy(dx: Float, dy: Float) {
-        val view = composeView ?: return
+        setWindowPositionExact(exactWindowX + dx, exactWindowY + dy)
+    }
+
+    private fun setWindowPositionExact(targetX: Float, targetY: Float) {
+        val container = rootContainer ?: return
         val params = layoutParams ?: return
         val displayMetrics = resources.displayMetrics
-        val maxX = (displayMetrics.widthPixels - 140).coerceAtLeast(0)
-        val maxY = (displayMetrics.heightPixels - 180).coerceAtLeast(0)
+        val viewW = container.width.takeIf { it > 0 } ?: (96 * displayMetrics.density).roundToInt()
+        val viewH = container.height.takeIf { it > 0 } ?: (104 * displayMetrics.density).roundToInt()
+        val maxX = (displayMetrics.widthPixels - viewW).coerceAtLeast(0).toFloat()
+        val maxY = (displayMetrics.heightPixels - viewH).coerceAtLeast(0).toFloat()
 
-        params.x = (params.x + dx.roundToInt()).coerceIn(0, maxX)
-        params.y = (params.y + dy.roundToInt()).coerceIn(60, maxY)
+        exactWindowX = targetX.coerceIn(0f, maxX)
+        exactWindowY = targetY.coerceIn(0f, maxY)
 
-        runCatching {
-            windowManager.updateViewLayout(view, params)
+        val roundedX = exactWindowX.roundToInt()
+        val roundedY = exactWindowY.roundToInt()
+        if (params.x != roundedX || params.y != roundedY) {
+            params.x = roundedX
+            params.y = roundedY
+            runCatching {
+                windowManager.updateViewLayout(container, params)
+            }
+        }
+        publishOverlayCenter()
+    }
+
+    private fun startFlingGlide(vxPxPerSec: Float, vyPxPerSec: Float) {
+        if (hypot(vxPxPerSec, vyPxPerSec) < 220f) return
+        flingAnimator?.cancel()
+
+        val startX = exactWindowX
+        val startY = exactWindowY
+        val glideDurationSec = 0.16f
+        val endX = startX + vxPxPerSec * glideDurationSec
+        val endY = startY + vyPxPerSec * glideDurationSec
+
+        flingAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 360L
+            interpolator = DecelerateInterpolator(2.2f)
+            addUpdateListener { anim ->
+                val t = anim.animatedValue as Float
+                val curX = startX + (endX - startX) * t
+                val curY = startY + (endY - startY) * t
+                setWindowPositionExact(curX, curY)
+            }
+            start()
         }
     }
 
+    private fun publishOverlayCenter() {
+        val container = rootContainer ?: return
+        val dm = resources.displayMetrics
+        val halfW = (container.width.takeIf { it > 0 } ?: (92 * dm.density).roundToInt()) / 2f
+        val halfH = (container.height.takeIf { it > 0 } ?: (104 * dm.density).roundToInt()) / 2f
+        coordinator.updateOverlayCenter(exactWindowX + halfW, exactWindowY + halfH)
+    }
+
     private fun detachOverlayView() {
-        composeView?.let { view ->
+        flingAnimator?.cancel()
+        flingAnimator = null
+        rootContainer?.let { view ->
             runCatching { windowManager.removeView(view) }
         }
+        rootContainer = null
         composeView = null
         lifecycleOwner?.onDestroy()
         lifecycleOwner = null
@@ -301,7 +445,6 @@ class NovaOverlayService : Service() {
 private fun NovaOverlayContent(
     coordinator: NovaCoordinator,
     expanded: Boolean,
-    onToggleExpand: () -> Unit,
     onMinimize: () -> Unit,
     onCloseOverlay: () -> Unit,
     onOpenFullApp: () -> Unit,
@@ -320,52 +463,42 @@ private fun NovaOverlayContent(
     val capturedDemoSteps by coordinator.capturedDemonstrationSteps.collectAsState()
     val liveWorkflowProgress by coordinator.liveWorkflowProgress.collectAsState()
     val userAssistancePrompt by coordinator.userAssistancePrompt.collectAsState()
+    val avatarScreenCue by coordinator.avatarScreenCue.collectAsState()
+    val overlayCenterScreen by coordinator.overlayCenterScreen.collectAsState()
+    val isOverlayDragging by coordinator.isOverlayDragging.collectAsState()
+    val overlayDragDelta by coordinator.overlayDragDelta.collectAsState()
+
+    val isRecording = demoState == DemonstrationRecordingState.RECORDING
 
     if (!expanded) {
-        // Floating Draggable Avatar Bubble
-        val isRecording = demoState == DemonstrationRecordingState.RECORDING
-        val borderColor = when {
-            isRecording -> NovaCoral
-            liveWorkflowProgress != null -> NovaIndigo
-            else -> NovaCyan.copy(alpha = 0.65f)
-        }
-        Surface(
-            shape = CircleShape,
-            color = NovaSurface.copy(alpha = 0.94f),
-            border = BorderStroke(if (isRecording) 2.5.dp else 1.5.dp, borderColor),
-            shadowElevation = 10.dp,
-            modifier = Modifier
-                .pointerInput(Unit) {
-                    detectDragGestures { change, dragAmount ->
-                        change.consume()
-                        onDrag(dragAmount.x, dragAmount.y)
-                    }
-                }
-                .clickable { onToggleExpand() }
+        // Free-floating, unclipped glowing cyan-mint orb character with room for jumps, turns, and shadow
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.size(width = 92.dp, height = 104.dp)
         ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.padding(4.dp)
-            ) {
-                NovaAvatarCanvas(
-                    state = avatarState,
-                    voiceLevel = voiceLevel,
-                    size = 64.dp
-                )
-                if (isRecording) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = NovaCoral,
-                        modifier = Modifier.align(Alignment.BottomCenter)
-                    ) {
-                        Text(
-                            text = "REC ${capturedDemoSteps.size}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                        )
-                    }
+            NovaAvatarCanvas(
+                state = avatarState,
+                voiceLevel = voiceLevel,
+                size = 86.dp,
+                isRecordingDemo = isRecording,
+                screenCue = avatarScreenCue,
+                avatarScreenCenter = overlayCenterScreen,
+                isDragging = isOverlayDragging,
+                dragVelocity = overlayDragDelta
+            )
+            if (isRecording) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = NovaCoral,
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                ) {
+                    Text(
+                        text = "REC ${capturedDemoSteps.size}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                    )
                 }
             }
         }
@@ -405,7 +538,11 @@ private fun NovaOverlayContent(
                 NovaAvatarCanvas(
                     state = avatarState,
                     voiceLevel = voiceLevel,
-                    size = 42.dp
+                    size = 44.dp,
+                    isRecordingDemo = isRecording,
+                    screenCue = avatarScreenCue,
+                    avatarScreenCenter = overlayCenterScreen,
+                    compactMode = true
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {

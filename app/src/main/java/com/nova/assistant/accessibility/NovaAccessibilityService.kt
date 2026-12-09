@@ -8,11 +8,20 @@ import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.nova.assistant.domain.AvatarCueType
+import com.nova.assistant.domain.AvatarScreenCue
 import com.nova.assistant.domain.ScrollDirection
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.abs
 
 class NovaAccessibilityService : AccessibilityService() {
+
+    private var lastCueScrollKey: String = ""
+    private var lastCueScrollFromIdx: Int = -1
+    private var lastCueScrollY: Int = -1
+    private var lastCueScrollX: Int = -1
+    private var lastCueWindowPkg: String = ""
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -24,6 +33,130 @@ class NovaAccessibilityService : AccessibilityService() {
         demonstrationRecorder?.onAccessibilityEvent(ev) {
             inspectActiveScreenSummary(maxItems = 12)
         }
+        dispatchAvatarCueIfRelevant(ev)
+    }
+
+    private fun dispatchAvatarCueIfRelevant(event: AccessibilityEvent) {
+        val listener = onScreenInteractionCue ?: return
+        val pkg = event.packageName?.toString().orEmpty()
+        if (pkg.isBlank() || pkg == packageName || pkg.contains("inputmethod")) return
+
+        val source = event.source
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                val center = extractBoundsCenter(source) ?: return
+                listener(
+                    AvatarScreenCue(
+                        id = System.nanoTime(),
+                        type = AvatarCueType.TAP_LOOK,
+                        targetScreenX = center.first,
+                        targetScreenY = center.second
+                    )
+                )
+            }
+
+            AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
+                if (source?.isEditable == true || source?.isClickable == true) {
+                    val center = extractBoundsCenter(source) ?: return
+                    listener(
+                        AvatarScreenCue(
+                            id = System.nanoTime(),
+                            type = AvatarCueType.TAP_LOOK,
+                            targetScreenX = center.first,
+                            targetScreenY = center.second
+                        )
+                    )
+                }
+            }
+
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                val center = extractBoundsCenter(source)
+                listener(
+                    AvatarScreenCue(
+                        id = System.nanoTime(),
+                        type = AvatarCueType.INPUT_TEXT,
+                        targetScreenX = center?.first,
+                        targetScreenY = center?.second
+                    )
+                )
+            }
+
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                val direction = resolveCueScrollDirection(pkg, event) ?: return
+                val center = extractBoundsCenter(source)
+                listener(
+                    AvatarScreenCue(
+                        id = System.nanoTime(),
+                        type = AvatarCueType.SCROLL,
+                        targetScreenX = center?.first,
+                        targetScreenY = center?.second,
+                        direction = direction
+                    )
+                )
+            }
+
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                if (pkg != lastCueWindowPkg && pkg != "com.android.systemui") {
+                    lastCueWindowPkg = pkg
+                    listener(
+                        AvatarScreenCue(
+                            id = System.nanoTime(),
+                            type = AvatarCueType.APP_SWITCH
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun extractBoundsCenter(source: AccessibilityNodeInfo?): Pair<Float, Float>? {
+        var current = source
+        val rect = Rect()
+        repeat(4) {
+            if (current == null) return null
+            current!!.getBoundsInScreen(rect)
+            if (!rect.isEmpty && rect.width() > 0 && rect.height() > 0) {
+                return rect.exactCenterX() to rect.exactCenterY()
+            }
+            current = current!!.parent
+        }
+        return null
+    }
+
+    private fun resolveCueScrollDirection(pkg: String, event: AccessibilityEvent): ScrollDirection? {
+        val deltaX = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) event.scrollDeltaX else 0
+        val deltaY = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) event.scrollDeltaY else 0
+
+        if (abs(deltaX) > abs(deltaY) && abs(deltaX) > 2) {
+            return if (deltaX < 0) ScrollDirection.LEFT else ScrollDirection.RIGHT
+        }
+        if (abs(deltaY) > 2) {
+            return if (deltaY < 0) ScrollDirection.UP else ScrollDirection.DOWN
+        }
+
+        val key = "$pkg|${event.className}"
+        val sameSource = key == lastCueScrollKey
+        val fromIdx = event.fromIndex
+        val sy = event.scrollY
+        val sx = event.scrollX
+
+        var resolved: ScrollDirection? = null
+        if (sameSource) {
+            when {
+                sy >= 0 && lastCueScrollY >= 0 && sy != lastCueScrollY ->
+                    resolved = if (sy < lastCueScrollY) ScrollDirection.UP else ScrollDirection.DOWN
+                sx >= 0 && lastCueScrollX >= 0 && sx != lastCueScrollX ->
+                    resolved = if (sx < lastCueScrollX) ScrollDirection.LEFT else ScrollDirection.RIGHT
+                fromIdx >= 0 && lastCueScrollFromIdx >= 0 && fromIdx != lastCueScrollFromIdx ->
+                    resolved = if (fromIdx < lastCueScrollFromIdx) ScrollDirection.UP else ScrollDirection.DOWN
+            }
+        }
+
+        lastCueScrollKey = key
+        lastCueScrollFromIdx = fromIdx
+        lastCueScrollY = sy
+        lastCueScrollX = sx
+        return resolved
     }
 
     override fun onInterrupt() {
@@ -423,5 +556,8 @@ class NovaAccessibilityService : AccessibilityService() {
 
         @Volatile
         var demonstrationRecorder: DemonstrationRecorder? = null
+
+        @Volatile
+        var onScreenInteractionCue: ((AvatarScreenCue) -> Unit)? = null
     }
 }

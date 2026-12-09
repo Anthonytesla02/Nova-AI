@@ -2,6 +2,7 @@ package com.nova.assistant.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -55,13 +56,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.nova.assistant.NovaCoordinator
 import com.nova.assistant.data.local.MessageEntity
+import com.nova.assistant.domain.DemonstrationRecordingState
 import com.nova.assistant.domain.MessageRole
 import com.nova.assistant.domain.NovaAvatarState
 import com.nova.assistant.overlay.NovaOverlayService
@@ -109,7 +114,9 @@ fun AssistantScreen(
     val pendingConfirmation by coordinator.pendingConfirmation.collectAsState()
     val permissions by coordinator.permissions.collectAsState()
     val overlayRunning by coordinator.overlayRunning.collectAsState()
+    val avatarScreenCue by coordinator.avatarScreenCue.collectAsState()
 
+    var headerAvatarCenter by remember { mutableStateOf<Offset?>(null) }
     var inputText by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
@@ -138,7 +145,16 @@ fun AssistantScreen(
                 NovaAvatarCanvas(
                     state = avatarState,
                     voiceLevel = voiceLevel,
-                    size = 56.dp
+                    size = 64.dp,
+                    isRecordingDemo = demoState == DemonstrationRecordingState.RECORDING,
+                    screenCue = avatarScreenCue,
+                    avatarScreenCenter = headerAvatarCenter,
+                    modifier = Modifier
+                        .onGloballyPositioned { coords ->
+                            val rect = coords.boundsInWindow()
+                            headerAvatarCenter = Offset(rect.center.x, rect.center.y)
+                        }
+                        .clickable { coordinator.triggerAvatarTapReaction() }
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {

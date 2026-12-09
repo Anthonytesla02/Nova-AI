@@ -1,6 +1,7 @@
 package com.nova.assistant
 
 import android.content.Context
+import androidx.compose.ui.geometry.Offset
 import com.nova.assistant.accessibility.AssistanceResolution
 import com.nova.assistant.accessibility.AutomationExecutor
 import com.nova.assistant.accessibility.DemonstrationRecorder
@@ -18,6 +19,8 @@ import com.nova.assistant.data.preferences.NovaSettings
 import com.nova.assistant.data.preferences.SecureKeyStore
 import com.nova.assistant.data.preferences.SettingsRepository
 import com.nova.assistant.domain.AutomationPlan
+import com.nova.assistant.domain.AvatarCueType
+import com.nova.assistant.domain.AvatarScreenCue
 import com.nova.assistant.domain.DemonstratedInteraction
 import com.nova.assistant.domain.DemonstrationRecordingState
 import com.nova.assistant.domain.LiveWorkflowProgress
@@ -189,6 +192,18 @@ class NovaCoordinator(
     private val _userAssistancePrompt = MutableStateFlow<UserAssistancePrompt?>(null)
     val userAssistancePrompt: StateFlow<UserAssistancePrompt?> = _userAssistancePrompt.asStateFlow()
 
+    private val _avatarScreenCue = MutableStateFlow<AvatarScreenCue?>(null)
+    val avatarScreenCue: StateFlow<AvatarScreenCue?> = _avatarScreenCue.asStateFlow()
+
+    private val _overlayCenterScreen = MutableStateFlow<Offset?>(null)
+    val overlayCenterScreen: StateFlow<Offset?> = _overlayCenterScreen.asStateFlow()
+
+    private val _isOverlayDragging = MutableStateFlow(false)
+    val isOverlayDragging: StateFlow<Boolean> = _isOverlayDragging.asStateFlow()
+
+    private val _overlayDragDelta = MutableStateFlow(Offset.Zero)
+    val overlayDragDelta: StateFlow<Offset> = _overlayDragDelta.asStateFlow()
+
     val avatarState: StateFlow<NovaAvatarState> = combine(
         isListening,
         _isThinking,
@@ -250,6 +265,36 @@ class NovaCoordinator(
 
     fun setOverlayRunning(running: Boolean) {
         _overlayRunning.value = running
+        if (!running) {
+            _overlayCenterScreen.value = null
+            _isOverlayDragging.value = false
+            _overlayDragDelta.value = Offset.Zero
+        }
+    }
+
+    fun updateOverlayCenter(centerX: Float, centerY: Float) {
+        _overlayCenterScreen.value = Offset(centerX, centerY)
+    }
+
+    fun setOverlayDragState(dragging: Boolean, deltaX: Float = 0f, deltaY: Float = 0f) {
+        _isOverlayDragging.value = dragging
+        _overlayDragDelta.value = if (dragging) Offset(deltaX, deltaY) else Offset.Zero
+    }
+
+    fun emitAvatarScreenCue(cue: AvatarScreenCue) {
+        // React to live screen gestures whenever Demonstration Mode is recording or overlay is floating
+        if (demonstrationRecorder.recordingState.value == DemonstrationRecordingState.RECORDING ||
+            _overlayRunning.value
+        ) {
+            _avatarScreenCue.value = cue
+        }
+    }
+
+    fun triggerAvatarTapReaction() {
+        _avatarScreenCue.value = AvatarScreenCue(
+            id = System.nanoTime(),
+            type = AvatarCueType.HAPPY_TAP
+        )
     }
 
     fun dismissError() {

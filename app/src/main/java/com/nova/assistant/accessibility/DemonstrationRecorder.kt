@@ -26,6 +26,10 @@ class DemonstrationRecorder(private val context: Context) {
     private var lastObservedPackage: String? = null
     private var lastEventFingerprint: String = ""
     private var lastEventTimestamp: Long = 0L
+    private var lastScrollKey: String = ""
+    private var lastScrollFromIndex: Int = -1
+    private var lastScrollOffsetY: Int = -1
+    private var lastScrollOffsetX: Int = -1
 
     private val ignoredPackages = setOf(
         context.packageName,
@@ -40,6 +44,10 @@ class DemonstrationRecorder(private val context: Context) {
         lastObservedPackage = null
         lastEventFingerprint = ""
         lastEventTimestamp = 0L
+        lastScrollKey = ""
+        lastScrollFromIndex = -1
+        lastScrollOffsetY = -1
+        lastScrollOffsetX = -1
         _recordingState.value = DemonstrationRecordingState.RECORDING
     }
 
@@ -195,10 +203,7 @@ class DemonstrationRecorder(private val context: Context) {
             }
 
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
-                val deltaY = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) event.scrollDeltaY else 0
-                if (deltaY == 0 && event.fromIndex < 0) return
-
-                val direction = if (deltaY < 0) ScrollDirection.UP else ScrollDirection.DOWN
+                val direction = resolveScrollDirection(pkg, event) ?: return
                 val currentList = _capturedSteps.value
                 val last = currentList.lastOrNull()
                 if (last != null &&
@@ -222,6 +227,42 @@ class DemonstrationRecorder(private val context: Context) {
                 appendStep(step)
             }
         }
+    }
+
+    private fun resolveScrollDirection(pkg: String, event: AccessibilityEvent): ScrollDirection? {
+        val deltaX = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) event.scrollDeltaX else 0
+        val deltaY = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) event.scrollDeltaY else 0
+
+        if (kotlin.math.abs(deltaX) > kotlin.math.abs(deltaY) && kotlin.math.abs(deltaX) > 2) {
+            return if (deltaX < 0) ScrollDirection.LEFT else ScrollDirection.RIGHT
+        }
+        if (kotlin.math.abs(deltaY) > 2) {
+            return if (deltaY < 0) ScrollDirection.UP else ScrollDirection.DOWN
+        }
+
+        val scrollKey = "$pkg|${event.className}"
+        val sameSource = scrollKey == lastScrollKey
+        val fromIdx = event.fromIndex
+        val sy = event.scrollY
+        val sx = event.scrollX
+
+        var detected: ScrollDirection? = null
+        if (sameSource) {
+            when {
+                sy >= 0 && lastScrollOffsetY >= 0 && sy != lastScrollOffsetY ->
+                    detected = if (sy < lastScrollOffsetY) ScrollDirection.UP else ScrollDirection.DOWN
+                sx >= 0 && lastScrollOffsetX >= 0 && sx != lastScrollOffsetX ->
+                    detected = if (sx < lastScrollOffsetX) ScrollDirection.LEFT else ScrollDirection.RIGHT
+                fromIdx >= 0 && lastScrollFromIndex >= 0 && fromIdx != lastScrollFromIndex ->
+                    detected = if (fromIdx < lastScrollFromIndex) ScrollDirection.UP else ScrollDirection.DOWN
+            }
+        }
+
+        lastScrollKey = scrollKey
+        lastScrollFromIndex = fromIdx
+        lastScrollOffsetY = sy
+        lastScrollOffsetX = sx
+        return detected
     }
 
     private fun appendStep(step: DemonstratedInteraction) {

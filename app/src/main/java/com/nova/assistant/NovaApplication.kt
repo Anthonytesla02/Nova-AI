@@ -47,5 +47,9 @@ class NovaApplication : Application() {
             demonstrationRecorder = demonstrationRecorder,
             workflowEngine = workflowEngine
         )
+
+        NovaAccessibilityService.onScreenInteractionCue = { cue ->
+            coordinator.emitAvatarScreenCue(cue)
+        }
     }
 }

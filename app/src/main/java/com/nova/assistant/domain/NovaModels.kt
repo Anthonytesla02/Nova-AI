@@ -92,3 +92,21 @@ data class PermissionSnapshot(
     val accessibilityEnabled: Boolean,
     val notificationsGranted: Boolean
 )
+
+enum class AvatarCueType {
+    TAP_LOOK,
+    INPUT_TEXT,
+    SCROLL,
+    APP_SWITCH,
+    HAPPY_TAP
+}
+
+data class AvatarScreenCue(
+    val id: Long,
+    val type: AvatarCueType,
+    val targetScreenX: Float? = null,
+    val targetScreenY: Float? = null,
+    val direction: ScrollDirection? = null,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
