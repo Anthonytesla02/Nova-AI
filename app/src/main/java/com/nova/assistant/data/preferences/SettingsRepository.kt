@@ -24,7 +24,18 @@ data class NovaSettings(
     val overlayAutoMinimize: Boolean = false
 ) {
     companion object {
-        const val DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+        const val DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+        const val FAST_GROQ_MODEL = "llama-3.1-8b-instant"
+
+        fun normalizeSavedModel(rawModel: String?): String {
+            val clean = rawModel?.trim().orEmpty()
+            return when {
+                clean.isEmpty() -> DEFAULT_GROQ_MODEL
+                clean.startsWith("gemini", ignoreCase = true) -> DEFAULT_GROQ_MODEL
+                clean.equals("llama-3.3-70b-versatile", ignoreCase = true) -> DEFAULT_GROQ_MODEL
+                else -> clean
+            }
+        }
     }
 }
 
@@ -41,12 +52,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     val settingsFlow: Flow<NovaSettings> = context.novaDataStore.data.map { prefs ->
-        val rawModel = prefs[Keys.GROQ_MODEL] ?: NovaSettings.DEFAULT_GROQ_MODEL
-        val safeModel = if (rawModel.startsWith("gemini", ignoreCase = true)) {
-            NovaSettings.DEFAULT_GROQ_MODEL
-        } else {
-            rawModel
-        }
+        val safeModel = NovaSettings.normalizeSavedModel(prefs[Keys.GROQ_MODEL])
         NovaSettings(
             autoSpeakResponses = prefs[Keys.AUTO_SPEAK] ?: true,
             preferOfflineSpeech = prefs[Keys.PREFER_OFFLINE_STT] ?: false,

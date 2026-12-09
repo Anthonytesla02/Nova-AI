@@ -40,7 +40,17 @@ class SecureKeyStore(context: Context) {
     fun hasConfiguredKey(): Boolean = getEffectiveGroqApiKey().isNotEmpty()
 
     fun isUsingBuildConfigKey(): Boolean {
-        return getUserGroqApiKey().isEmpty() && BuildConfig.GROQ_API_KEY.isNotBlank()
+        return getUserGroqApiKey().isEmpty() && BuildConfig.GROQ_API_KEY.trim().isNotEmpty()
+    }
+
+    fun getMaskedEffectiveKeyPreview(): String {
+        val effective = getEffectiveGroqApiKey()
+        if (effective.isEmpty()) return ""
+        return if (effective.length >= 10) {
+            "${effective.take(4)}••••${effective.takeLast(4)}"
+        } else {
+            "••••${effective.takeLast(2)}"
+        }
     }
 
     fun clearGroqApiKey() {

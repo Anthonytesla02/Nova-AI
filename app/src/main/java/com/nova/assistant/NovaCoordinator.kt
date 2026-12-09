@@ -99,6 +99,21 @@ class NovaCoordinator(
     private val _hasApiKey = MutableStateFlow(secureKeyStore.hasConfiguredKey())
     val hasApiKey: StateFlow<Boolean> = _hasApiKey.asStateFlow()
 
+    private val _isUsingCiKey = MutableStateFlow(secureKeyStore.isUsingBuildConfigKey())
+    val isUsingCiKey: StateFlow<Boolean> = _isUsingCiKey.asStateFlow()
+
+    private val _maskedKeyPreview = MutableStateFlow(secureKeyStore.getMaskedEffectiveKeyPreview())
+    val maskedKeyPreview: StateFlow<String> = _maskedKeyPreview.asStateFlow()
+
+    private val _availableGroqModels = MutableStateFlow<List<String>>(emptyList())
+    val availableGroqModels: StateFlow<List<String>> = _availableGroqModels.asStateFlow()
+
+    private val _isLoadingModels = MutableStateFlow(false)
+    val isLoadingModels: StateFlow<Boolean> = _isLoadingModels.asStateFlow()
+
+    private val _modelsFetchError = MutableStateFlow<String?>(null)
+    val modelsFetchError: StateFlow<String?> = _modelsFetchError.asStateFlow()
+
     val settings: StateFlow<NovaSettings> = settingsRepository.settingsFlow.stateIn(
         scope = scope,
         started = SharingStarted.Eagerly,
@@ -204,7 +219,33 @@ class NovaCoordinator(
     fun refreshPermissions() {
         _permissions.value = PermissionHelper.snapshot(context)
         speechRecognizer.refreshCapabilities()
+        syncKeyState()
+    }
+
+    private fun syncKeyState() {
         _hasApiKey.value = secureKeyStore.hasConfiguredKey()
+        _isUsingCiKey.value = secureKeyStore.isUsingBuildConfigKey()
+        _maskedKeyPreview.value = secureKeyStore.getMaskedEffectiveKeyPreview()
+    }
+
+    fun refreshGroqModels() {
+        val apiKey = secureKeyStore.getEffectiveGroqApiKey()
+        if (apiKey.isBlank()) {
+            _modelsFetchError.value = "Configure a Groq API key first to load your account's models."
+            return
+        }
+        scope.launch {
+            _isLoadingModels.value = true
+            _modelsFetchError.value = null
+            groqClient.fetchAvailableChatModels(apiKey)
+                .onSuccess { models ->
+                    _availableGroqModels.value = models
+                }
+                .onFailure { err ->
+                    _modelsFetchError.value = err.localizedMessage ?: "Failed to load models from Groq."
+                }
+            _isLoadingModels.value = false
+        }
     }
 
     fun setOverlayRunning(running: Boolean) {
@@ -284,13 +325,15 @@ class NovaCoordinator(
 
     fun saveApiKey(key: String) {
         secureKeyStore.saveGroqApiKey(key)
-        _hasApiKey.value = secureKeyStore.hasConfiguredKey()
+        syncKeyState()
         _errorBanner.value = null
+        _modelsFetchError.value = null
     }
 
     fun clearApiKey() {
         secureKeyStore.clearGroqApiKey()
-        _hasApiKey.value = secureKeyStore.hasConfiguredKey()
+        syncKeyState()
+        _modelsFetchError.value = null
     }
 
     fun clearTaskHistory() {
@@ -386,6 +429,9 @@ class NovaCoordinator(
                     )
                 ) {
                     is GroqResult.Success -> {
+                        if (!result.resolvedModel.equals(currentSettings.groqModel, ignoreCase = true)) {
+                            settingsRepository.setGroqModel(result.resolvedModel)
+                        }
                         val reply = result.reply
                         recordAssistantReply(
                             conversationId = convId,

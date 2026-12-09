@@ -19,7 +19,11 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        val ciGroqKey = System.getenv("GROQ_API_KEY") ?: ""
+        val ciGroqKey = (System.getenv("GROQ_API_KEY") ?: "")
+            .trim()
+            .removeSurrounding("\"")
+            .removeSurrounding("'")
+            .trim()
         val escapedKey = ciGroqKey.replace("\\", "\\\\").replace("\"", "\\\"")
         buildConfigField("String", "GROQ_API_KEY", "\"$escapedKey\"")
     }
