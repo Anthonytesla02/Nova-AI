@@ -4,16 +4,20 @@ import android.content.Context
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class NovaTextToSpeech(context: Context) {
 
     private var tts: TextToSpeech? = null
     private var isInitialized = false
+    private val pendingUtterances = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
     private val _isReady = MutableStateFlow(false)
     val isReady: StateFlow<Boolean> = _isReady.asStateFlow()
@@ -53,19 +57,23 @@ class NovaTextToSpeech(context: Context) {
 
                     override fun onDone(utteranceId: String?) {
                         _isSpeaking.value = false
+                        utteranceId?.let { id -> pendingUtterances.remove(id)?.complete(true) }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
                         _isSpeaking.value = false
+                        utteranceId?.let { id -> pendingUtterances.remove(id)?.complete(false) }
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
                         _isSpeaking.value = false
+                        utteranceId?.let { id -> pendingUtterances.remove(id)?.complete(false) }
                     }
 
                     override fun onStop(utteranceId: String?, interrupted: Boolean) {
                         _isSpeaking.value = false
+                        utteranceId?.let { id -> pendingUtterances.remove(id)?.complete(false) }
                     }
                 })
             } else {
@@ -90,10 +98,43 @@ class NovaTextToSpeech(context: Context) {
         engine.speak(clean, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
     }
 
+    suspend fun speakAndAwait(
+        text: String,
+        speechRate: Float = 1.02f,
+        pitch: Float = 1.05f,
+        timeoutMs: Long = 3_500L
+    ): Boolean {
+        val clean = text.trim()
+        if (!isInitialized || clean.isEmpty()) return false
+        val engine = tts ?: return false
+
+        val utteranceId = UUID.randomUUID().toString()
+        val deferred = CompletableDeferred<Boolean>()
+        pendingUtterances[utteranceId] = deferred
+
+        return try {
+            engine.setSpeechRate(speechRate.coerceIn(0.6f, 1.8f))
+            engine.setPitch(pitch.coerceIn(0.7f, 1.5f))
+            val params = Bundle()
+            _isSpeaking.value = true
+            val result = engine.speak(clean, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+            if (result != TextToSpeech.SUCCESS) {
+                _isSpeaking.value = false
+                pendingUtterances.remove(utteranceId)
+                return false
+            }
+            withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
+        } finally {
+            pendingUtterances.remove(utteranceId)
+        }
+    }
+
     fun stop() {
         runCatching {
             tts?.stop()
         }
+        pendingUtterances.values.forEach { it.complete(false) }
+        pendingUtterances.clear()
         _isSpeaking.value = false
     }
 
@@ -102,6 +143,8 @@ class NovaTextToSpeech(context: Context) {
             tts?.stop()
             tts?.shutdown()
         }
+        pendingUtterances.values.forEach { it.complete(false) }
+        pendingUtterances.clear()
         tts = null
         isInitialized = false
         _isSpeaking.value = false

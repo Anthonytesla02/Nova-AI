@@ -25,6 +25,21 @@ workflows:
             fi
           fi
           chmod +x gradlew
+      - name: Fetch and verify sherpa-onnx wake-word assets
+        script: |
+          mkdir -p app/libs app/src/main/assets/kws /tmp/kws-model
+          AAR_SHA="1a0408dd0b315e20c2f7a340476c56e5581e923f44e0dc38e9f7750640905efc"
+          if [ ! -f app/libs/sherpa-onnx-2.0.4.aar ] || [ "$(shasum -a 256 app/libs/sherpa-onnx-2.0.4.aar | awk '{print $1}')" != "$AAR_SHA" ]; then
+            curl -fsSL -o app/libs/sherpa-onnx-2.0.4.aar "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar"
+            echo "$AAR_SHA  app/libs/sherpa-onnx-2.0.4.aar" | shasum -a 256 -c -
+          fi
+          MODEL_SHA="2e6ac2577310bfa2f4b6b5fab0478b868c9d0b2cb2c51b3e13b50581b588864d"
+          curl -fsSL -o /tmp/kws-model/gigaspeech-mobile.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile.tar.bz2"
+          echo "$MODEL_SHA  /tmp/kws-model/gigaspeech-mobile.tar.bz2" | shasum -a 256 -c -
+          tar -xjf /tmp/kws-model/gigaspeech-mobile.tar.bz2 -C /tmp/kws-model
+          cp /tmp/kws-model/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx app/src/main/assets/kws/
+          cp /tmp/kws-model/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile/decoder-epoch-12-avg-2-chunk-16-left-64.onnx app/src/main/assets/kws/
+          cp /tmp/kws-model/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx app/src/main/assets/kws/
       - name: Run unit tests
         script: |
           ./gradlew testDebugUnitTest --no-daemon
@@ -70,6 +85,21 @@ workflows:
             fi
           fi
           chmod +x gradlew
+      - name: Fetch and verify sherpa-onnx wake-word assets
+        script: |
+          mkdir -p app/libs app/src/main/assets/kws /tmp/kws-model
+          AAR_SHA="1a0408dd0b315e20c2f7a340476c56e5581e923f44e0dc38e9f7750640905efc"
+          if [ ! -f app/libs/sherpa-onnx-2.0.4.aar ] || [ "$(shasum -a 256 app/libs/sherpa-onnx-2.0.4.aar | awk '{print $1}')" != "$AAR_SHA" ]; then
+            curl -fsSL -o app/libs/sherpa-onnx-2.0.4.aar "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar"
+            echo "$AAR_SHA  app/libs/sherpa-onnx-2.0.4.aar" | shasum -a 256 -c -
+          fi
+          MODEL_SHA="2e6ac2577310bfa2f4b6b5fab0478b868c9d0b2cb2c51b3e13b50581b588864d"
+          curl -fsSL -o /tmp/kws-model/gigaspeech-mobile.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile.tar.bz2"
+          echo "$MODEL_SHA  /tmp/kws-model/gigaspeech-mobile.tar.bz2" | shasum -a 256 -c -
+          tar -xjf /tmp/kws-model/gigaspeech-mobile.tar.bz2 -C /tmp/kws-model
+          cp /tmp/kws-model/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx app/src/main/assets/kws/
+          cp /tmp/kws-model/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile/decoder-epoch-12-avg-2-chunk-16-left-64.onnx app/src/main/assets/kws/
+          cp /tmp/kws-model/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx app/src/main/assets/kws/
       - name: Run unit tests
         script: |
           ./gradlew testReleaseUnitTest --no-daemon

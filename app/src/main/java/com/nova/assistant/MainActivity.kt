@@ -100,21 +100,37 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleVoiceIntent(intent: Intent?, coordinator: NovaCoordinator) {
-        if (intent?.getBooleanExtra(EXTRA_OPEN_VOICE_MODE, false) == true) {
-            val modeName = intent.getStringExtra(EXTRA_VOICE_SESSION_MODE)
-            val mode = if (modeName == VoiceSessionMode.LIVE_TRANSLATOR.name) {
-                VoiceSessionMode.LIVE_TRANSLATOR
-            } else {
-                VoiceSessionMode.COMPANION
+        if (intent == null) return
+        if (intent.hasExtra(EXTRA_OPEN_TAB)) {
+            val tabIndex = intent.getIntExtra(EXTRA_OPEN_TAB, -1)
+            if (tabIndex in 0..4) {
+                coordinator.requestTabJump(tabIndex)
             }
-            coordinator.openVoiceMode(mode)
+            intent.removeExtra(EXTRA_OPEN_TAB)
+        }
+        if (intent.getBooleanExtra(EXTRA_OPEN_VOICE_MODE, false)) {
+            val attachExisting = intent.getBooleanExtra(EXTRA_ATTACH_EXISTING_LIVE, false)
+            if (attachExisting) {
+                coordinator.attachToActiveVoiceUi()
+            } else {
+                val modeName = intent.getStringExtra(EXTRA_VOICE_SESSION_MODE)
+                val mode = if (modeName == VoiceSessionMode.LIVE_TRANSLATOR.name) {
+                    VoiceSessionMode.LIVE_TRANSLATOR
+                } else {
+                    VoiceSessionMode.COMPANION
+                }
+                coordinator.openVoiceMode(mode)
+            }
             intent.removeExtra(EXTRA_OPEN_VOICE_MODE)
+            intent.removeExtra(EXTRA_ATTACH_EXISTING_LIVE)
         }
     }
 
     companion object {
         const val EXTRA_OPEN_VOICE_MODE = "nova_extra_open_voice_mode"
         const val EXTRA_VOICE_SESSION_MODE = "nova_extra_voice_session_mode"
+        const val EXTRA_OPEN_TAB = "nova_extra_open_tab"
+        const val EXTRA_ATTACH_EXISTING_LIVE = "nova_extra_attach_existing_live"
     }
 }
 
@@ -149,7 +165,11 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> coordinator.refreshPermissions()
+                Lifecycle.Event.ON_START -> coordinator.onHostAppForegrounded()
+                Lifecycle.Event.ON_RESUME -> {
+                    coordinator.wakeWordManager.setAppForeground(true)
+                    coordinator.refreshPermissions()
+                }
                 Lifecycle.Event.ON_STOP -> coordinator.onHostAppBackgrounded()
                 else -> Unit
             }

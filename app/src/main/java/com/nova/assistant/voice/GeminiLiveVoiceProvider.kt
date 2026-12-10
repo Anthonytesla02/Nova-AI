@@ -123,6 +123,12 @@ class GeminiLiveVoiceProvider(
     private var lastOutputSnippet: String = ""
     private var lastOutputTimestampMs: Long = 0L
 
+    @Volatile
+    private var isSystemAckSuppressed = false
+
+    @Volatile
+    private var lastSpeechActivityMs: Long = 0L
+
     private var activeInputEntryId: String? = null
     private var activeOutputEntryId: String? = null
 
@@ -142,9 +148,13 @@ class GeminiLiveVoiceProvider(
         }
         audioEngine.onAudioChunkCaptured = { pcmBytes, rms ->
             val ws = activeWebSocket
-            if (ws != null && setupCompleted && !isPaused && !_isMicMuted.value && !endedExplicitly) {
+            if (ws != null && setupCompleted && !isPaused && !_isMicMuted.value && !isSystemAckSuppressed && !endedExplicitly) {
                 val isSpeakerphoneBleedWindow =
                     audioEngine.isPlaybackOrTailActive() && !audioEngine.hasExternalHeadsetConnected()
+                val isClearNearFieldSpeech = rms >= 0.08f && (!isSpeakerphoneBleedWindow || rms >= 0.24f)
+                if (isClearNearFieldSpeech) {
+                    lastSpeechActivityMs = System.currentTimeMillis()
+                }
                 val outboundBytes = if (isSpeakerphoneBleedWindow && rms < 0.24f) {
                     // Send silent PCM for quiet loudspeaker echo tail so server VAD only triggers on real near-field barge-in speech
                     ByteArray(pcmBytes.size)
@@ -230,7 +240,7 @@ class GeminiLiveVoiceProvider(
     fun setMicMuted(muted: Boolean) {
         if (_isMicMuted.value == muted) return
         _isMicMuted.value = muted
-        audioEngine.setMicPaused(isPaused || muted)
+        audioEngine.setMicPaused(isPaused || muted || isSystemAckSuppressed)
         if (muted && setupCompleted && !isPaused && !endedExplicitly) {
             // End current user audio turn cleanly so Nova keeps speaking without interruption
             runCatching {
@@ -238,6 +248,15 @@ class GeminiLiveVoiceProvider(
             }
         }
     }
+
+    fun setSystemAckSuppressed(suppressed: Boolean) {
+        isSystemAckSuppressed = suppressed
+        audioEngine.setMicPaused(isPaused || _isMicMuted.value || suppressed)
+    }
+
+    fun getLastSpeechActivityMs(): Long = lastSpeechActivityMs
+
+    fun isPlaybackOrTailActive(): Boolean = isModelAudioPlaying || audioEngine.isPlaybackOrTailActive()
 
     fun toggleMicMuted() {
         setMicMuted(!_isMicMuted.value)
@@ -250,7 +269,7 @@ class GeminiLiveVoiceProvider(
             return
         }
         isPaused = false
-        audioEngine.setMicPaused(_isMicMuted.value)
+        audioEngine.setMicPaused(_isMicMuted.value || isSystemAckSuppressed)
         _errorMessage.value = null
         _connectionDetail.value = "Live · ${_activeModel.value}"
         _liveVoiceState.value = if (isModelAudioPlaying) LiveVoiceState.SPEAKING else LiveVoiceState.LISTENING
@@ -270,6 +289,7 @@ class GeminiLiveVoiceProvider(
     fun endSession() {
         endedExplicitly = true
         isPaused = false
+        isSystemAckSuppressed = false
         _isMicMuted.value = false
         setupCompleted = false
         reconnectJob?.cancel()
@@ -465,7 +485,8 @@ class GeminiLiveVoiceProvider(
                 is LiveServerEvent.SetupComplete -> {
                     setupCompleted = true
                     reconnectAttempts = 0
-                    audioEngine.setMicPaused(isPaused || _isMicMuted.value)
+                    lastSpeechActivityMs = System.currentTimeMillis()
+                    audioEngine.setMicPaused(isPaused || _isMicMuted.value || isSystemAckSuppressed)
                     _errorMessage.value = null
                     _connectionDetail.value = "Live · $modelId"
                     _liveVoiceState.value = if (isPaused) LiveVoiceState.PAUSED else LiveVoiceState.LISTENING
@@ -481,6 +502,7 @@ class GeminiLiveVoiceProvider(
 
                 is LiveServerEvent.InputTranscript -> {
                     if (isLikelySelfEcho(event.text, config.mode)) continue
+                    lastSpeechActivityMs = System.currentTimeMillis()
                     upsertTranscript(
                         isUserInput = true,
                         rawText = event.text,

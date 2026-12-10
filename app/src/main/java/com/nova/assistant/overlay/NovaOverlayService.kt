@@ -96,6 +96,7 @@ import com.nova.assistant.domain.NovaAvatarState
 import com.nova.assistant.ui.components.DemonstrationRecordingBar
 import com.nova.assistant.ui.components.LiveWorkflowControlBar
 import com.nova.assistant.ui.components.NovaAvatarCanvas
+import com.nova.assistant.wakeword.WakeWordState
 import com.nova.assistant.ui.theme.NovaAmber
 import com.nova.assistant.ui.theme.NovaCoral
 import com.nova.assistant.ui.theme.NovaCyan
@@ -348,9 +349,11 @@ class NovaOverlayService : Service() {
                             setExpanded(false)
                         },
                         onLaunchLiveVoice = {
+                            val attachActive = coordinator.wakeWordManager.isHandsFreeWakeSessionActive()
                             val openIntent = Intent(this@NovaOverlayService, MainActivity::class.java).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                                 putExtra(MainActivity.EXTRA_OPEN_VOICE_MODE, true)
+                                putExtra(MainActivity.EXTRA_ATTACH_EXISTING_LIVE, attachActive)
                             }
                             startActivity(openIntent)
                             setExpanded(false)
@@ -588,6 +591,7 @@ private fun NovaOverlayContent(
     val executionProgress by coordinator.executionProgress.collectAsState()
     val liveWorkflowProgress by coordinator.liveWorkflowProgress.collectAsState()
     val userAssistancePrompt by coordinator.userAssistancePrompt.collectAsState()
+    val wakeWordStatus by coordinator.wakeWordStatus.collectAsState()
 
     var inputText by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
@@ -634,13 +638,16 @@ private fun NovaOverlayContent(
                         style = MaterialTheme.typography.titleMedium,
                         color = NovaTextPrimary
                     )
-                    val statusLabel = when (avatarState) {
-                        NovaAvatarState.LISTENING -> "Listening..."
-                        NovaAvatarState.THINKING -> "Thinking..."
-                        NovaAvatarState.SPEAKING -> "Speaking"
-                        NovaAvatarState.OFFLINE -> "Offline mode"
-                        NovaAvatarState.ERROR -> "Attention needed"
-                        NovaAvatarState.IDLE -> if (isOnline) "Online" else "Offline"
+                    val statusLabel = when {
+                        wakeWordStatus.state == WakeWordState.WAKE_DETECTED ||
+                            wakeWordStatus.state == WakeWordState.CONNECTING -> "Heard \"Hey Nova\"..."
+                        avatarState == NovaAvatarState.LISTENING -> "Listening..."
+                        avatarState == NovaAvatarState.THINKING -> "Thinking..."
+                        avatarState == NovaAvatarState.SPEAKING -> "Speaking"
+                        avatarState == NovaAvatarState.OFFLINE -> "Offline mode"
+                        avatarState == NovaAvatarState.ERROR -> "Attention needed"
+                        wakeWordStatus.state == WakeWordState.LISTENING -> "\"Hey Nova\" ready"
+                        else -> if (isOnline) "Online" else "Offline"
                     }
                     Text(
                         text = statusLabel,

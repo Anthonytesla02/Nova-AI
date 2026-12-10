@@ -6,4 +6,7 @@
     <string name="overlay_notification_channel_name">Nova Floating Assistant</string>
     <string name="overlay_notification_title">Nova is active</string>
     <string name="overlay_notification_body">Tap the floating avatar anytime to talk or run a quick action.</string>
+    <string name="wakeword_notification_channel_name">Nova Wake-Word Standby</string>
+    <string name="wakeword_notification_title">Listening locally for \"Hey Nova\"</string>
+    <string name="wakeword_notification_body">Offline on-device detection only. No audio is uploaded until triggered.</string>
 </resources>

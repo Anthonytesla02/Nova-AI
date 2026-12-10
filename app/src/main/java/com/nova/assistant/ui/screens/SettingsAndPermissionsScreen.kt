@@ -114,6 +114,7 @@ fun SettingsAndPermissionsScreen(
     val hasGeminiKey by coordinator.hasGeminiKey.collectAsState()
     val maskedGeminiKeyPreview by coordinator.maskedGeminiKeyPreview.collectAsState()
     val hasGeminiAuthConfigured by coordinator.hasGeminiAuthConfigured.collectAsState()
+    val wakeWordStatus by coordinator.wakeWordStatus.collectAsState()
 
     var apiKeyDraft by remember { mutableStateOf(coordinator.secureKeyStore.getUserGroqApiKey()) }
     var showApiKey by remember { mutableStateOf(false) }
@@ -393,6 +394,19 @@ fun SettingsAndPermissionsScreen(
                     }
                 }
             }
+        }
+
+        item {
+            Spacer(modifier = Modifier.height(6.dp))
+            WakeWordSettingsSection(
+                coordinator = coordinator,
+                settings = settings,
+                permissions = permissions,
+                wakeStatus = wakeWordStatus,
+                hasGeminiAuth = hasGeminiAuthConfigured,
+                onRequestMicrophone = onRequestMicrophone,
+                onRequestNotifications = onRequestNotifications
+            )
         }
 
         item {

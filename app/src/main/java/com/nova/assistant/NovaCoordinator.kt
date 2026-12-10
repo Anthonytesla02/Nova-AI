@@ -64,6 +64,10 @@ import com.nova.assistant.voice.GeminiLiveVoiceProvider
 import com.nova.assistant.voice.LiveSessionRequestConfig
 import com.nova.assistant.voice.NovaSpeechRecognizer
 import com.nova.assistant.voice.NovaTextToSpeech
+import com.nova.assistant.wakeword.WakeWordManager
+import com.nova.assistant.wakeword.WakeWordSensitivity
+import com.nova.assistant.wakeword.WakeWordState
+import com.nova.assistant.wakeword.WakeWordStatusSnapshot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -161,6 +165,29 @@ class NovaCoordinator(
     val requestedVoiceTabJump: StateFlow<Int?> = _requestedVoiceTabJump.asStateFlow()
 
     private var pendingStartLiveAfterMicGrant = false
+    private var pendingStartWakeWordAfterMicGrant = false
+
+    val wakeWordManager: WakeWordManager by lazy {
+        WakeWordManager(
+            context = context,
+            settingsRepository = settingsRepository,
+            liveVoiceProvider = liveVoiceProvider,
+            textToSpeech = textToSpeech,
+            startLiveConversationFromWake = { startLiveSessionFromWakeWord() },
+            endLiveConversation = { endLiveVoice() },
+            onWakeVisualFeedback = { isForeground ->
+                triggerAvatarTapReaction()
+                if (isForeground) {
+                    _voiceModeOpen.value = true
+                }
+            },
+            onRequestOpenVoiceUiIfForeground = {
+                _voiceModeOpen.value = true
+            }
+        )
+    }
+
+    val wakeWordStatus: StateFlow<WakeWordStatusSnapshot> by lazy { wakeWordManager.status }
 
     val settings: StateFlow<NovaSettings> = settingsRepository.settingsFlow.stateIn(
         scope = scope,
@@ -434,6 +461,7 @@ class NovaCoordinator(
     fun toggleVoiceInput() {
         if (isListening.value) {
             speechRecognizer.stopListening()
+            wakeWordManager.resumeStandbyIfNeeded()
             return
         }
 
@@ -442,15 +470,18 @@ class NovaCoordinator(
             textToSpeech.stop()
         }
         _errorBanner.value = null
+        wakeWordManager.pauseStandbyForManualVoiceSession()
 
         val currentSettings = settings.value
         speechRecognizer.startListening(
             preferOffline = currentSettings.preferOfflineSpeech,
             isOnline = isOnline.value,
             onFinalResult = { transcript ->
+                wakeWordManager.resumeStandbyIfNeeded()
                 submitUserMessage(transcript)
             },
             onError = { errMsg ->
+                wakeWordManager.resumeStandbyIfNeeded()
                 _errorBanner.value = errMsg
             }
         )
@@ -523,19 +554,100 @@ class NovaCoordinator(
 
     // --- Real-Time Speech-to-Speech Voice Mode & Two-Way Live Translator ---
 
+    fun requestTabJump(tabIndex: Int) {
+        if (tabIndex in 0..4) {
+            _requestedVoiceTabJump.value = tabIndex
+        }
+    }
+
     fun consumeRequestedTabJump() {
         _requestedVoiceTabJump.value = null
+    }
+
+    fun attachToActiveVoiceUi() {
+        if (liveVoiceState.value != LiveVoiceState.DISCONNECTED || wakeWordManager.isHandsFreeWakeSessionActive()) {
+            _voiceModeOpen.value = true
+        } else {
+            openVoiceMode(VoiceSessionMode.COMPANION)
+        }
+    }
+
+    fun toggleWakeWordStandby(enabled: Boolean) {
+        if (!enabled) {
+            pendingStartWakeWordAfterMicGrant = false
+            wakeWordManager.stopWakeWordStandby()
+            return
+        }
+        refreshPermissions()
+        if (!_permissions.value.microphoneGranted) {
+            pendingStartWakeWordAfterMicGrant = true
+            wakeWordManager.startWakeWordStandby()
+            return
+        }
+        pendingStartWakeWordAfterMicGrant = false
+        wakeWordManager.startWakeWordStandby()
+    }
+
+    fun requestWakeWordStandbyAfterPermissionPrompt() {
+        pendingStartWakeWordAfterMicGrant = true
+    }
+
+    fun setWakeWordSensitivity(sensitivity: WakeWordSensitivity) {
+        scope.launch {
+            settingsRepository.setWakeWordSensitivity(sensitivity)
+        }
+    }
+
+    fun setWakeWordConversationTimeoutSec(seconds: Int) {
+        scope.launch {
+            settingsRepository.setWakeWordConversationTimeoutSec(seconds)
+        }
+    }
+
+    fun setWakeWordReturnToStandby(enabled: Boolean) {
+        scope.launch {
+            settingsRepository.setWakeWordReturnToStandby(enabled)
+        }
+    }
+
+    fun setWakeWordSpeakClosingAck(enabled: Boolean) {
+        scope.launch {
+            settingsRepository.setWakeWordSpeakClosingAck(enabled)
+        }
+    }
+
+    fun onHostAppForegrounded() {
+        wakeWordManager.setAppForeground(true)
+        refreshPermissions()
+        val s = settings.value
+        if (s.wakeWordEnabled &&
+            _permissions.value.microphoneGranted &&
+            wakeWordManager.status.value.state == WakeWordState.DISABLED &&
+            liveVoiceState.value == LiveVoiceState.DISCONNECTED
+        ) {
+            wakeWordManager.startWakeWordStandby()
+        }
     }
 
     fun onMicrophonePermissionResult(granted: Boolean) {
         refreshPermissions()
         if (!granted) {
             pendingStartLiveAfterMicGrant = false
+            pendingStartWakeWordAfterMicGrant = false
+            wakeWordManager.resumeStandbyIfNeeded()
             return
         }
+        val shouldStartWake = pendingStartWakeWordAfterMicGrant
+        pendingStartWakeWordAfterMicGrant = false
+
         if (pendingStartLiveAfterMicGrant || _voiceModeOpen.value) {
             pendingStartLiveAfterMicGrant = false
+            if (shouldStartWake) {
+                scope.launch { settingsRepository.setWakeWordEnabled(true) }
+            }
             startOrResumeLiveVoice()
+        } else if (shouldStartWake) {
+            wakeWordManager.startWakeWordStandby()
         } else {
             toggleVoiceInput()
         }
@@ -545,6 +657,7 @@ class NovaCoordinator(
         speechRecognizer.stopListening()
         textToSpeech.stop()
         _errorBanner.value = null
+        wakeWordManager.pauseStandbyForManualVoiceSession()
         _voiceModeOpen.value = true
 
         refreshPermissions()
@@ -568,6 +681,7 @@ class NovaCoordinator(
             pendingStartLiveAfterMicGrant = true
             return
         }
+        wakeWordManager.pauseStandbyForManualVoiceSession()
         if (liveVoiceState.value == LiveVoiceState.PAUSED) {
             liveVoiceProvider.resumeSession()
         } else {
@@ -651,6 +765,11 @@ class NovaCoordinator(
     }
 
     fun onHostAppBackgrounded() {
+        wakeWordManager.setAppForeground(false)
+        if (wakeWordManager.isHandsFreeWakeSessionActive()) {
+            // Preserve hands-free "Hey Nova" Gemini Live sessions running across apps
+            return
+        }
         val state = liveVoiceState.value
         if (state != LiveVoiceState.DISCONNECTED && state != LiveVoiceState.PAUSED) {
             liveVoiceProvider.pauseSession("Paused automatically while Nova is in the background")
@@ -692,6 +811,23 @@ class NovaCoordinator(
                 }
             }
         }
+    }
+
+    private suspend fun startLiveSessionFromWakeWord() {
+        speechRecognizer.stopListening()
+        textToSpeech.stop()
+        val s = settingsRepository.settingsFlow.first()
+        val memorySnapshot = buildMemoryPromptSnapshot()
+        liveVoiceProvider.startSession(
+            config = LiveSessionRequestConfig(
+                mode = VoiceSessionMode.COMPANION,
+                settings = s,
+                memorySnapshot = memorySnapshot,
+                tokenEndpointUrl = s.geminiTokenEndpointUrl,
+                userGeminiApiKey = secureKeyStore.getUserGeminiApiKey()
+            ),
+            resetTranscripts = true
+        )
     }
 
     private fun startLiveSession(mode: VoiceSessionMode, resetTranscripts: Boolean) {

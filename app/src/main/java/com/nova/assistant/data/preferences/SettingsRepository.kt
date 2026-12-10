@@ -6,9 +6,12 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.nova.assistant.wakeword.WakeWordSensitivity
+import com.nova.assistant.wakeword.WakeWordSettings
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -31,8 +34,30 @@ data class NovaSettings(
     val translatorOtherLanguage: String = "fr",
     val showVoiceTranscript: Boolean = true,
     val voiceAudioOutputMode: String = "AUTO_SPEAKER",
-    val geminiTokenEndpointUrl: String = ""
+    val geminiTokenEndpointUrl: String = "",
+    val wakeWordEnabled: Boolean = false,
+    val wakeWordPhrase: String = WakeWordSettings.DEFAULT_WAKE_PHRASE,
+    val wakeWordSensitivity: String = WakeWordSensitivity.BALANCED.name,
+    val wakeWordCooldownMs: Long = WakeWordSettings.DEFAULT_COOLDOWN_MS,
+    val wakeWordConversationTimeoutSec: Int = WakeWordSettings.DEFAULT_CONVERSATION_TIMEOUT_SEC,
+    val wakeWordReturnToStandby: Boolean = true,
+    val wakeWordSpeakClosingAck: Boolean = true
 ) {
+    fun toWakeWordSettings(): WakeWordSettings {
+        return WakeWordSettings(
+            enabled = wakeWordEnabled,
+            wakePhrase = wakeWordPhrase.trim().ifEmpty { WakeWordSettings.DEFAULT_WAKE_PHRASE },
+            sensitivity = WakeWordSensitivity.fromRaw(wakeWordSensitivity),
+            cooldownMs = wakeWordCooldownMs.coerceIn(1_000L, 12_000L),
+            conversationTimeoutSec = wakeWordConversationTimeoutSec.coerceIn(
+                WakeWordSettings.MIN_CONVERSATION_TIMEOUT_SEC,
+                WakeWordSettings.MAX_CONVERSATION_TIMEOUT_SEC
+            ),
+            returnToStandbyAfterConversation = wakeWordReturnToStandby,
+            speakTimeoutClosingAck = wakeWordSpeakClosingAck
+        )
+    }
+
     companion object {
         const val DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
         const val FAST_GROQ_MODEL = "llama-3.1-8b-instant"
@@ -77,6 +102,13 @@ class SettingsRepository(private val context: Context) {
         val SHOW_VOICE_TRANSCRIPT = booleanPreferencesKey("show_voice_transcript")
         val VOICE_AUDIO_OUTPUT_MODE = stringPreferencesKey("voice_audio_output_mode")
         val GEMINI_TOKEN_ENDPOINT_URL = stringPreferencesKey("gemini_token_endpoint_url")
+        val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
+        val WAKE_WORD_PHRASE = stringPreferencesKey("wake_word_phrase")
+        val WAKE_WORD_SENSITIVITY = stringPreferencesKey("wake_word_sensitivity")
+        val WAKE_WORD_COOLDOWN_MS = longPreferencesKey("wake_word_cooldown_ms")
+        val WAKE_WORD_TIMEOUT_SEC = intPreferencesKey("wake_word_timeout_sec")
+        val WAKE_WORD_RETURN_TO_STANDBY = booleanPreferencesKey("wake_word_return_to_standby")
+        val WAKE_WORD_CLOSING_ACK = booleanPreferencesKey("wake_word_closing_ack")
     }
 
     val settingsFlow: Flow<NovaSettings> = context.novaDataStore.data.map { prefs ->
@@ -99,7 +131,15 @@ class SettingsRepository(private val context: Context) {
             translatorOtherLanguage = prefs[Keys.TRANSLATOR_OTHER_LANG] ?: "fr",
             showVoiceTranscript = prefs[Keys.SHOW_VOICE_TRANSCRIPT] ?: true,
             voiceAudioOutputMode = prefs[Keys.VOICE_AUDIO_OUTPUT_MODE] ?: "AUTO_SPEAKER",
-            geminiTokenEndpointUrl = prefs[Keys.GEMINI_TOKEN_ENDPOINT_URL].orEmpty()
+            geminiTokenEndpointUrl = prefs[Keys.GEMINI_TOKEN_ENDPOINT_URL].orEmpty(),
+            wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: false,
+            wakeWordPhrase = prefs[Keys.WAKE_WORD_PHRASE] ?: WakeWordSettings.DEFAULT_WAKE_PHRASE,
+            wakeWordSensitivity = prefs[Keys.WAKE_WORD_SENSITIVITY] ?: WakeWordSensitivity.BALANCED.name,
+            wakeWordCooldownMs = prefs[Keys.WAKE_WORD_COOLDOWN_MS] ?: WakeWordSettings.DEFAULT_COOLDOWN_MS,
+            wakeWordConversationTimeoutSec = prefs[Keys.WAKE_WORD_TIMEOUT_SEC]
+                ?: WakeWordSettings.DEFAULT_CONVERSATION_TIMEOUT_SEC,
+            wakeWordReturnToStandby = prefs[Keys.WAKE_WORD_RETURN_TO_STANDBY] ?: true,
+            wakeWordSpeakClosingAck = prefs[Keys.WAKE_WORD_CLOSING_ACK] ?: true
         )
     }
 
@@ -184,5 +224,36 @@ class SettingsRepository(private val context: Context) {
         context.novaDataStore.edit {
             it[Keys.GEMINI_TOKEN_ENDPOINT_URL] = url.trim()
         }
+    }
+
+    suspend fun setWakeWordEnabled(enabled: Boolean) {
+        context.novaDataStore.edit { it[Keys.WAKE_WORD_ENABLED] = enabled }
+    }
+
+    suspend fun setWakeWordSensitivity(sensitivity: WakeWordSensitivity) {
+        context.novaDataStore.edit { it[Keys.WAKE_WORD_SENSITIVITY] = sensitivity.name }
+    }
+
+    suspend fun setWakeWordCooldownMs(cooldownMs: Long) {
+        context.novaDataStore.edit {
+            it[Keys.WAKE_WORD_COOLDOWN_MS] = cooldownMs.coerceIn(1_000L, 12_000L)
+        }
+    }
+
+    suspend fun setWakeWordConversationTimeoutSec(timeoutSec: Int) {
+        context.novaDataStore.edit {
+            it[Keys.WAKE_WORD_TIMEOUT_SEC] = timeoutSec.coerceIn(
+                WakeWordSettings.MIN_CONVERSATION_TIMEOUT_SEC,
+                WakeWordSettings.MAX_CONVERSATION_TIMEOUT_SEC
+            )
+        }
+    }
+
+    suspend fun setWakeWordReturnToStandby(enabled: Boolean) {
+        context.novaDataStore.edit { it[Keys.WAKE_WORD_RETURN_TO_STANDBY] = enabled }
+    }
+
+    suspend fun setWakeWordSpeakClosingAck(enabled: Boolean) {
+        context.novaDataStore.edit { it[Keys.WAKE_WORD_CLOSING_ACK] = enabled }
     }
 }

@@ -88,6 +88,7 @@ import com.nova.assistant.domain.VoiceSessionMode
 import com.nova.assistant.domain.VoiceTranscriptEntry
 import com.nova.assistant.domain.VoiceTranscriptSpeaker
 import com.nova.assistant.ui.components.NovaAvatarCanvas
+import com.nova.assistant.wakeword.WakeWordTimeoutPhase
 import com.nova.assistant.ui.theme.NovaAmber
 import com.nova.assistant.ui.theme.NovaCoral
 import com.nova.assistant.ui.theme.NovaCyan
@@ -124,6 +125,7 @@ fun VoiceModeScreen(
     val isOnline by coordinator.isOnline.collectAsState()
     val avatarState by coordinator.avatarState.collectAsState()
     val isMicMuted by coordinator.isLiveMicMuted.collectAsState()
+    val wakeWordStatus by coordinator.wakeWordStatus.collectAsState()
 
     BackHandler {
         onClose()
@@ -222,6 +224,9 @@ fun VoiceModeScreen(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = when {
+                            wakeWordStatus.timeoutPhase == WakeWordTimeoutPhase.PROMPTED_STILL_THERE ||
+                                wakeWordStatus.timeoutPhase == WakeWordTimeoutPhase.GRACE_COUNTDOWN ->
+                                "Still there? Speak to stay live"
                             isMicMuted && liveState == LiveVoiceState.SPEAKING -> "Mic Muted · Nova Speaking"
                             isMicMuted && liveState == LiveVoiceState.LISTENING -> "Mic Muted · Ready"
                             else -> connectionDetail ?: when (liveState) {
@@ -428,24 +433,29 @@ fun VoiceModeScreen(
                 )
             }
 
-            val stateHeadline = when (liveState) {
-                LiveVoiceState.DISCONNECTED -> "Tap Start to speak with Nova"
-                LiveVoiceState.CONNECTING -> "Connecting to Nova Live..."
-                LiveVoiceState.LISTENING -> when {
-                    isMicMuted -> "Mic muted — tap Unmute to speak"
-                    sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Listening for either speaker..."
-                    else -> "Listening — speak naturally"
+            val stateHeadline = when {
+                wakeWordStatus.timeoutPhase == WakeWordTimeoutPhase.PROMPTED_STILL_THERE ||
+                    wakeWordStatus.timeoutPhase == WakeWordTimeoutPhase.GRACE_COUNTDOWN ->
+                    "Still there? Speak anytime to continue"
+                else -> when (liveState) {
+                    LiveVoiceState.DISCONNECTED -> "Tap Start to speak with Nova"
+                    LiveVoiceState.CONNECTING -> "Connecting to Nova Live..."
+                    LiveVoiceState.LISTENING -> when {
+                        isMicMuted -> "Mic muted — tap Unmute to speak"
+                        sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Listening for either speaker..."
+                        else -> "Listening — speak naturally"
+                    }
+                    LiveVoiceState.THINKING -> "Understanding..."
+                    LiveVoiceState.SPEAKING -> when {
+                        isMicMuted && sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Interpreting (mic muted)"
+                        isMicMuted -> "Nova is speaking (mic muted)"
+                        sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Interpreting live..."
+                        else -> "Nova is speaking (speak or tap to interrupt)"
+                    }
+                    LiveVoiceState.PAUSED -> "Session paused"
+                    LiveVoiceState.RECONNECTING -> "Reconnecting..."
+                    LiveVoiceState.ERROR -> "Connection issue"
                 }
-                LiveVoiceState.THINKING -> "Understanding..."
-                LiveVoiceState.SPEAKING -> when {
-                    isMicMuted && sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Interpreting (mic muted)"
-                    isMicMuted -> "Nova is speaking (mic muted)"
-                    sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Interpreting live..."
-                    else -> "Nova is speaking (speak or tap to interrupt)"
-                }
-                LiveVoiceState.PAUSED -> "Session paused"
-                LiveVoiceState.RECONNECTING -> "Reconnecting..."
-                LiveVoiceState.ERROR -> "Connection issue"
             }
 
             Text(

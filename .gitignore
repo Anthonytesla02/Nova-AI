@@ -15,3 +15,6 @@ app/build/
 *.keystore
 captures/
 .cxx/
+app/libs/*.aar
+app/src/main/assets/kws/*.onnx
+
