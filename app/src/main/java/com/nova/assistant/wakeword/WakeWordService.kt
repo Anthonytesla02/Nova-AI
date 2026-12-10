@@ -249,7 +249,7 @@ class WakeWordService : Service() {
 
         val worker = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            var localRecord: AudioRecord? = null
+            var cleanupRecord: AudioRecord? = null
             try {
                 val frameSamples = WakeWordAudioProcessor.FRAME_SAMPLES
                 val frameBytes = frameSamples * 2
@@ -259,31 +259,31 @@ class WakeWordService : Service() {
                     AudioFormat.ENCODING_PCM_16BIT
                 ).coerceAtLeast(frameBytes * 3)
 
-                localRecord = AudioRecord(
+                val createdRecord = AudioRecord(
                     MediaRecorder.AudioSource.VOICE_RECOGNITION,
                     WakeWordAudioProcessor.SAMPLE_RATE_HZ,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
                     minBufBytes
                 )
-                if (localRecord.state != AudioRecord.STATE_INITIALIZED) {
-                    localRecord.release()
-                    localRecord = null
+                if (createdRecord.state != AudioRecord.STATE_INITIALIZED) {
+                    createdRecord.release()
                     shouldCapture.set(false)
                     wakeWordManager.markMicHardwareReleased(true)
                     wakeWordManager.onServiceError("Standby microphone failed to initialize (in use by another app).")
                     return@Thread
                 }
 
+                cleanupRecord = createdRecord
                 synchronized(recordLock) {
-                    audioRecord = localRecord
+                    audioRecord = createdRecord
                 }
                 wakeWordManager.markMicHardwareReleased(false)
                 wakeWordManager.audioProcessor.resetAudioGate()
                 synchronized(engineLock) {
                     engine.resetStream()
                 }
-                localRecord.startRecording()
+                createdRecord.startRecording()
                 wakeWordManager.onStandbyListeningActive(settings.wakePhrase)
 
                 // Reused fixed buffers -> zero allocations inside capture loop
@@ -292,7 +292,7 @@ class WakeWordService : Service() {
                 val processor = wakeWordManager.audioProcessor
 
                 while (shouldCapture.get()) {
-                    val read = localRecord.read(pcmShortBuffer, 0, frameSamples, AudioRecord.READ_BLOCKING)
+                    val read = createdRecord.read(pcmShortBuffer, 0, frameSamples, AudioRecord.READ_BLOCKING)
                     if (!shouldCapture.get()) break
 
                     if (read > 0) {
@@ -317,14 +317,14 @@ class WakeWordService : Service() {
                             shouldCapture.set(false)
                             synchronized(recordLock) {
                                 runCatching {
-                                    localRecord.stop()
-                                    localRecord.release()
+                                    createdRecord.stop()
+                                    createdRecord.release()
                                 }
-                                if (audioRecord === localRecord) {
+                                if (audioRecord === createdRecord) {
                                     audioRecord = null
                                 }
                             }
-                            localRecord = null
+                            cleanupRecord = null
                             wakeWordManager.markMicHardwareReleased(true)
                             wakeWordManager.onWakePhraseDetected(
                                 detectedPhrase = detected,
@@ -347,7 +347,7 @@ class WakeWordService : Service() {
             } finally {
                 shouldCapture.set(false)
                 synchronized(recordLock) {
-                    localRecord?.let { rec ->
+                    cleanupRecord?.let { rec ->
                         runCatching {
                             rec.stop()
                             rec.release()
