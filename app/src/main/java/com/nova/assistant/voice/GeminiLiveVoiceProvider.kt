@@ -56,7 +56,7 @@ class GeminiLiveVoiceProvider(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
+        .pingInterval(30, TimeUnit.SECONDS)
         .build()
 
     private val json = Json {
@@ -87,6 +87,9 @@ class GeminiLiveVoiceProvider(
 
     private val _activeModel = MutableStateFlow(GeminiLiveProtocol.DEFAULT_LIVE_MODEL)
     val activeModel: StateFlow<String> = _activeModel.asStateFlow()
+
+    private val _isMicMuted = MutableStateFlow(false)
+    val isMicMuted: StateFlow<Boolean> = _isMicMuted.asStateFlow()
 
     private val sessionGen = AtomicLong(0L)
     private var activeWebSocket: WebSocket? = null
@@ -139,7 +142,7 @@ class GeminiLiveVoiceProvider(
         }
         audioEngine.onAudioChunkCaptured = { pcmBytes, rms ->
             val ws = activeWebSocket
-            if (ws != null && setupCompleted && !isPaused && !endedExplicitly) {
+            if (ws != null && setupCompleted && !isPaused && !_isMicMuted.value && !endedExplicitly) {
                 val isSpeakerphoneBleedWindow =
                     audioEngine.isPlaybackOrTailActive() && !audioEngine.hasExternalHeadsetConnected()
                 val outboundBytes = if (isSpeakerphoneBleedWindow && rms < 0.24f) {
@@ -182,6 +185,7 @@ class GeminiLiveVoiceProvider(
             _translatorDetection.value = TranslatorDetectionState()
             activeInputEntryId = null
             activeOutputEntryId = null
+            _isMicMuted.value = false
         }
 
         endedExplicitly = false
@@ -223,6 +227,22 @@ class GeminiLiveVoiceProvider(
         _liveVoiceState.value = LiveVoiceState.PAUSED
     }
 
+    fun setMicMuted(muted: Boolean) {
+        if (_isMicMuted.value == muted) return
+        _isMicMuted.value = muted
+        audioEngine.setMicPaused(isPaused || muted)
+        if (muted && setupCompleted && !isPaused && !endedExplicitly) {
+            // End current user audio turn cleanly so Nova keeps speaking without interruption
+            runCatching {
+                activeWebSocket?.send(GeminiLiveProtocol.buildAudioStreamEndFrame())
+            }
+        }
+    }
+
+    fun toggleMicMuted() {
+        setMicMuted(!_isMicMuted.value)
+    }
+
     fun resumeSession() {
         val cfg = currentConfig ?: return
         if (endedExplicitly || activeWebSocket == null || !setupCompleted) {
@@ -230,10 +250,10 @@ class GeminiLiveVoiceProvider(
             return
         }
         isPaused = false
-        audioEngine.setMicPaused(false)
+        audioEngine.setMicPaused(_isMicMuted.value)
         _errorMessage.value = null
         _connectionDetail.value = "Live · ${_activeModel.value}"
-        _liveVoiceState.value = LiveVoiceState.LISTENING
+        _liveVoiceState.value = if (isModelAudioPlaying) LiveVoiceState.SPEAKING else LiveVoiceState.LISTENING
     }
 
     fun interruptResponse() {
@@ -250,6 +270,7 @@ class GeminiLiveVoiceProvider(
     fun endSession() {
         endedExplicitly = true
         isPaused = false
+        _isMicMuted.value = false
         setupCompleted = false
         reconnectJob?.cancel()
         reconnectJob = null
@@ -444,6 +465,7 @@ class GeminiLiveVoiceProvider(
                 is LiveServerEvent.SetupComplete -> {
                     setupCompleted = true
                     reconnectAttempts = 0
+                    audioEngine.setMicPaused(isPaused || _isMicMuted.value)
                     _errorMessage.value = null
                     _connectionDetail.value = "Live · $modelId"
                     _liveVoiceState.value = if (isPaused) LiveVoiceState.PAUSED else LiveVoiceState.LISTENING

@@ -98,6 +98,7 @@ fun AssistantScreen(
     coordinator: NovaCoordinator,
     onOpenSettingsTab: () -> Unit,
     onRequestMicrophone: () -> Unit,
+    isVisible: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -153,6 +154,7 @@ fun AssistantScreen(
                     isRecordingDemo = demoState == DemonstrationRecordingState.RECORDING,
                     screenCue = avatarScreenCue,
                     avatarScreenCenter = headerAvatarCenter,
+                    paused = !isVisible,
                     modifier = Modifier
                         .onGloballyPositioned { coords ->
                             val rect = coords.boundsInWindow()

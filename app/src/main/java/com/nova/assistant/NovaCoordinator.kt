@@ -186,6 +186,10 @@ class NovaCoordinator(
     val liveConnectionDetail: StateFlow<String?> = liveVoiceProvider.connectionDetail
     val liveErrorMessage: StateFlow<String?> = liveVoiceProvider.errorMessage
     val liveActiveModel: StateFlow<String> = liveVoiceProvider.activeModel
+    val isLiveMicMuted: StateFlow<Boolean> = liveVoiceProvider.isMicMuted
+
+    @Volatile
+    private var overlayScreenInteractive = true
 
     val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
     val isListening: StateFlow<Boolean> = speechRecognizer.isListening
@@ -225,28 +229,28 @@ class NovaCoordinator(
     val taskHistory: StateFlow<List<TaskHistoryEntity>> =
         taskHistoryDao.observeRecentTasks().stateIn(
             scope = scope,
-            started = SharingStarted.Eagerly,
+            started = SharingStarted.WhileSubscribed(5_000L),
             initialValue = emptyList()
         )
 
     val skills: StateFlow<List<SkillEntity>> =
         skillDao.observeAllSkills().stateIn(
             scope = scope,
-            started = SharingStarted.Eagerly,
+            started = SharingStarted.WhileSubscribed(5_000L),
             initialValue = emptyList()
         )
 
     val skillExecutionLogs: StateFlow<List<SkillExecutionLogEntity>> =
         skillExecutionLogDao.observeAllLogs().stateIn(
             scope = scope,
-            started = SharingStarted.Eagerly,
+            started = SharingStarted.WhileSubscribed(5_000L),
             initialValue = emptyList()
         )
 
     val memories: StateFlow<List<MemoryEntity>> =
         memoryDao.observeAllMemories().stateIn(
             scope = scope,
-            started = SharingStarted.Eagerly,
+            started = SharingStarted.WhileSubscribed(5_000L),
             initialValue = emptyList()
         )
 
@@ -329,6 +333,11 @@ class NovaCoordinator(
         scope.launch {
             ensureActiveConversation()
         }
+        scope.launch {
+            demonstrationRecorder.recordingState.collect {
+                syncAccessibilityMonitoring()
+            }
+        }
     }
 
     fun refreshPermissions() {
@@ -372,6 +381,21 @@ class NovaCoordinator(
             _isOverlayDragging.value = false
             _overlayDragDelta.value = Offset.Zero
         }
+        syncAccessibilityMonitoring()
+    }
+
+    fun setOverlayScreenInteractive(interactive: Boolean) {
+        overlayScreenInteractive = interactive
+        syncAccessibilityMonitoring()
+    }
+
+    private fun syncAccessibilityMonitoring() {
+        val demoRecording = demonstrationRecorder.recordingState.value == DemonstrationRecordingState.RECORDING
+        val overlayActive = _overlayRunning.value && overlayScreenInteractive
+        NovaAccessibilityService.updateMonitoringState(
+            demoRecording = demoRecording,
+            avatarCuesEnabled = demoRecording || overlayActive
+        )
     }
 
     fun updateOverlayCenter(centerX: Float, centerY: Float) {
@@ -384,9 +408,9 @@ class NovaCoordinator(
     }
 
     fun emitAvatarScreenCue(cue: AvatarScreenCue) {
-        // React to live screen gestures whenever Demonstration Mode is recording or overlay is floating
+        // React to live screen gestures whenever Demonstration Mode is recording or overlay is visible on an awake screen
         if (demonstrationRecorder.recordingState.value == DemonstrationRecordingState.RECORDING ||
-            _overlayRunning.value
+            (_overlayRunning.value && overlayScreenInteractive)
         ) {
             _avatarScreenCue.value = cue
         }
@@ -564,6 +588,14 @@ class NovaCoordinator(
 
     fun interruptLiveVoice() {
         liveVoiceProvider.interruptResponse()
+    }
+
+    fun setLiveMicMuted(muted: Boolean) {
+        liveVoiceProvider.setMicMuted(muted)
+    }
+
+    fun toggleLiveMicMuted() {
+        liveVoiceProvider.toggleMicMuted()
     }
 
     fun switchVoiceSessionMode(mode: VoiceSessionMode) {

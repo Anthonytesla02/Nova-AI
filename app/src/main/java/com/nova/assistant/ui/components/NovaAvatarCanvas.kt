@@ -13,6 +13,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -33,6 +34,9 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.nova.assistant.domain.AvatarCueType
 import com.nova.assistant.domain.AvatarGazeMath
 import com.nova.assistant.domain.AvatarScreenCue
@@ -56,43 +60,84 @@ fun NovaAvatarCanvas(
     avatarScreenCenter: Offset? = null,
     isDragging: Boolean = false,
     dragVelocity: Offset = Offset.Zero,
-    compactMode: Boolean = false
+    compactMode: Boolean = false,
+    paused: Boolean = false
 ) {
     val displayMetrics = LocalContext.current.resources.displayMetrics
     val screenWidthPx = displayMetrics.widthPixels.toFloat().coerceAtLeast(320f)
     val screenHeightPx = displayMetrics.heightPixels.toFloat().coerceAtLeast(480f)
 
-    val infiniteTransition = rememberInfiniteTransition(label = "nova_orb_character")
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isLifecycleStarted by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, _ ->
+            isLifecycleStarted = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
-    val breathPhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "breath"
-    )
+    val isAnimating = !paused && isLifecycleStarted
 
-    val speechWave by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 460, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "speech_wave"
-    )
+    val needsContinuousBreath = isAnimating && (
+        state == NovaAvatarState.LISTENING ||
+            state == NovaAvatarState.SPEAKING ||
+            state == NovaAvatarState.THINKING ||
+            isRecordingDemo ||
+            isDragging
+        )
 
-    val recordPulse by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "record_pulse"
-    )
+    val breathPhase = if (needsContinuousBreath) {
+        val transition = rememberInfiniteTransition(label = "nova_breath")
+        val value by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2f * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 3200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "breath"
+        )
+        value
+    } else {
+        0f
+    }
+
+    val speechWave = if (isAnimating && state == NovaAvatarState.SPEAKING) {
+        val transition = rememberInfiniteTransition(label = "nova_speech_wave")
+        val value by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2f * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 460, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "speech_wave"
+        )
+        value
+    } else {
+        0f
+    }
+
+    val recordPulse = if (isAnimating && isRecordingDemo) {
+        val transition = rememberInfiniteTransition(label = "nova_record_pulse")
+        val value by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "record_pulse"
+        )
+        value
+    } else {
+        0f
+    }
 
     // Autonomous gesture targets (blinks, idle jumps, happy > < eyes, turns, zooms)
     var blinkTarget by remember { mutableFloatStateOf(0f) }
@@ -112,14 +157,18 @@ fun NovaAvatarCanvas(
     var cueHappyEyes by remember { mutableFloatStateOf(0f) }
     var cueActive by remember { mutableStateOf(false) }
 
-    // Natural randomized blinking loop
-    LaunchedEffect(Unit) {
+    // Natural randomized blinking loop (suspended cleanly when paused or off-screen)
+    LaunchedEffect(isAnimating) {
+        if (!isAnimating) {
+            blinkTarget = 0f
+            return@LaunchedEffect
+        }
         while (true) {
-            delay(Random.nextLong(2200L, 4300L))
+            delay(Random.nextLong(3000L, 5800L))
             blinkTarget = 1f
             delay(115L)
             blinkTarget = 0f
-            if (Random.nextFloat() < 0.26f) {
+            if (Random.nextFloat() < 0.24f) {
                 delay(110L)
                 blinkTarget = 1f
                 delay(100L)
@@ -128,14 +177,16 @@ fun NovaAvatarCanvas(
         }
     }
 
-    // Playful character idle / thinking / speaking / error choreography (matching GIF personality)
-    LaunchedEffect(state) {
+    // Playful character idle / thinking / speaking / error choreography (suspended when hidden/paused)
+    LaunchedEffect(state, isAnimating, compactMode) {
         autoYaw = 0f
         autoPitch = 0f
         autoJump = 0f
         autoSquash = 0f
         autoZoom = 1f
         autoHappyEyes = 0f
+
+        if (!isAnimating) return@LaunchedEffect
 
         while (true) {
             when (state) {
@@ -176,18 +227,22 @@ fun NovaAvatarCanvas(
                     delay(120L)
                     autoYaw = 0f
                     autoZoom = 1f
-                    delay(1500L)
+                    delay(2000L)
                 }
 
                 NovaAvatarState.OFFLINE -> {
                     autoZoom = 0.94f
                     autoPitch = 0.14f
                     autoYaw = 0f
-                    delay(1400L)
+                    delay(2400L)
                 }
 
                 NovaAvatarState.IDLE -> {
-                    delay(Random.nextLong(1900L, 3400L))
+                    if (compactMode) {
+                        delay(4000L)
+                        continue
+                    }
+                    delay(Random.nextLong(4200L, 7600L))
                     if (cueActive || isDragging) continue
 
                     when (Random.nextInt(4)) {
@@ -247,7 +302,8 @@ fun NovaAvatarCanvas(
     }
 
     // Live Demonstration & Screen Interaction Cue Choreography (taps, inputs, scrolls, switches)
-    LaunchedEffect(screenCue?.id) {
+    LaunchedEffect(screenCue?.id, isAnimating) {
+        if (!isAnimating) return@LaunchedEffect
         val cue = screenCue ?: return@LaunchedEffect
         cueActive = true
 
@@ -497,6 +553,8 @@ fun NovaAvatarCanvas(
         else -> Color(0xFF24E8A6)
     }
 
+    val chevronPath = remember { Path() }
+
     Canvas(modifier = modifier.size(size)) {
         val w = this.size.width
         val h = this.size.height
@@ -667,21 +725,20 @@ fun NovaAvatarCanvas(
                     val chevronScale = (0.55f + happyProgress * 0.45f) * radius * 0.125f
                     val cw = chevronScale * foreshorten
                     val ch = chevronScale * 0.72f
-                    val path = Path().apply {
-                        if (side < 0f) {
-                            // Left eye '>'
-                            moveTo(cx - cw * 0.75f, cy - ch)
-                            lineTo(cx + cw * 0.65f, cy)
-                            lineTo(cx - cw * 0.75f, cy + ch)
-                        } else {
-                            // Right eye '<'
-                            moveTo(cx + cw * 0.75f, cy - ch)
-                            lineTo(cx - cw * 0.65f, cy)
-                            lineTo(cx + cw * 0.75f, cy + ch)
-                        }
+                    chevronPath.reset()
+                    if (side < 0f) {
+                        // Left eye '>'
+                        chevronPath.moveTo(cx - cw * 0.75f, cy - ch)
+                        chevronPath.lineTo(cx + cw * 0.65f, cy)
+                        chevronPath.lineTo(cx - cw * 0.75f, cy + ch)
+                    } else {
+                        // Right eye '<'
+                        chevronPath.moveTo(cx + cw * 0.75f, cy - ch)
+                        chevronPath.lineTo(cx - cw * 0.65f, cy)
+                        chevronPath.lineTo(cx + cw * 0.75f, cy + ch)
                     }
                     drawPath(
-                        path = path,
+                        path = chevronPath,
                         color = eyeColor,
                         style = Stroke(
                             width = radius * 0.088f,

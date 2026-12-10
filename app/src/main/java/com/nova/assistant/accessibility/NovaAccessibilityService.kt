@@ -22,29 +22,51 @@ class NovaAccessibilityService : AccessibilityService() {
     private var lastCueScrollY: Int = -1
     private var lastCueScrollX: Int = -1
     private var lastCueWindowPkg: String = ""
+    private var lastScrollOrTextCueMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        applyMonitoringConfig()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val ev = event ?: return
-        demonstrationRecorder?.onAccessibilityEvent(ev) {
-            inspectActiveScreenSummary(maxItems = 12)
+        if (!demoRecordingActive && !avatarCueMonitoringEnabled) return
+
+        if (demoRecordingActive) {
+            demonstrationRecorder?.onAccessibilityEvent(ev) {
+                inspectActiveScreenSummary(maxItems = 12)
+            }
         }
-        dispatchAvatarCueIfRelevant(ev)
+        if (avatarCueMonitoringEnabled) {
+            dispatchAvatarCueIfRelevant(ev)
+        }
+    }
+
+    fun applyMonitoringConfig() {
+        val info = serviceInfo ?: return
+        val desiredEvents = if (demoRecordingActive || avatarCueMonitoringEnabled) {
+            ACTIVE_EVENT_TYPES
+        } else {
+            0
+        }
+        if (info.eventTypes != desiredEvents) {
+            info.eventTypes = desiredEvents
+            runCatching { serviceInfo = info }
+        }
     }
 
     private fun dispatchAvatarCueIfRelevant(event: AccessibilityEvent) {
+        if (!avatarCueMonitoringEnabled) return
         val listener = onScreenInteractionCue ?: return
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg.isBlank() || pkg == packageName || pkg.contains("inputmethod")) return
 
-        val source = event.source
+        val now = System.currentTimeMillis()
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                val center = extractBoundsCenter(source) ?: return
+                val center = extractBoundsCenter(event.source) ?: return
                 listener(
                     AvatarScreenCue(
                         id = System.nanoTime(),
@@ -56,6 +78,7 @@ class NovaAccessibilityService : AccessibilityService() {
             }
 
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
+                val source = event.source
                 if (source?.isEditable == true || source?.isClickable == true) {
                     val center = extractBoundsCenter(source) ?: return
                     listener(
@@ -70,7 +93,9 @@ class NovaAccessibilityService : AccessibilityService() {
             }
 
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
-                val center = extractBoundsCenter(source)
+                if (now - lastScrollOrTextCueMs < CUE_THROTTLE_MS) return
+                lastScrollOrTextCueMs = now
+                val center = extractBoundsCenter(event.source)
                 listener(
                     AvatarScreenCue(
                         id = System.nanoTime(),
@@ -82,8 +107,10 @@ class NovaAccessibilityService : AccessibilityService() {
             }
 
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                if (now - lastScrollOrTextCueMs < CUE_THROTTLE_MS) return
                 val direction = resolveCueScrollDirection(pkg, event) ?: return
-                val center = extractBoundsCenter(source)
+                lastScrollOrTextCueMs = now
+                val center = extractBoundsCenter(event.source)
                 listener(
                     AvatarScreenCue(
                         id = System.nanoTime(),
@@ -551,6 +578,14 @@ class NovaAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val CUE_THROTTLE_MS = 320L
+        private const val ACTIVE_EVENT_TYPES =
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                AccessibilityEvent.TYPE_VIEW_CLICKED or
+                AccessibilityEvent.TYPE_VIEW_FOCUSED or
+                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED or
+                AccessibilityEvent.TYPE_VIEW_SCROLLED
+
         @Volatile
         var instance: NovaAccessibilityService? = null
 
@@ -559,5 +594,17 @@ class NovaAccessibilityService : AccessibilityService() {
 
         @Volatile
         var onScreenInteractionCue: ((AvatarScreenCue) -> Unit)? = null
+
+        @Volatile
+        private var demoRecordingActive: Boolean = false
+
+        @Volatile
+        private var avatarCueMonitoringEnabled: Boolean = false
+
+        fun updateMonitoringState(demoRecording: Boolean, avatarCuesEnabled: Boolean) {
+            demoRecordingActive = demoRecording
+            avatarCueMonitoringEnabled = avatarCuesEnabled
+            instance?.applyMonitoringConfig()
+        }
     }
 }

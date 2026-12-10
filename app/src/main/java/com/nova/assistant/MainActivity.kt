@@ -261,6 +261,7 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
                 coordinator = coordinator,
                 onOpenSettingsTab = { selectedTab = 4 },
                 onRequestMicrophone = requestMic,
+                isVisible = selectedTab == 0 && !voiceModeOpen,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)

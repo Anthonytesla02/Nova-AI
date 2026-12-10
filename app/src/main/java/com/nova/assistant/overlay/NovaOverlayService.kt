@@ -6,8 +6,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.os.Build
@@ -79,6 +81,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
@@ -119,6 +122,7 @@ class NovaOverlayService : Service() {
     private var exactWindowX: Float = 40f
     private var exactWindowY: Float = 260f
     private var flingAnimator: ValueAnimator? = null
+    private var screenStateReceiver: BroadcastReceiver? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -139,9 +143,12 @@ class NovaOverlayService : Service() {
             return
         }
 
+        registerScreenStateReceiver()
+
         runCatching {
             attachOverlayView()
             coordinator.setOverlayRunning(true)
+            coordinator.setOverlayScreenInteractive(true)
         }.onFailure {
             detachOverlayView()
             coordinator.setOverlayRunning(false)
@@ -164,9 +171,49 @@ class NovaOverlayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        unregisterScreenStateReceiver()
+        coordinator.setOverlayScreenInteractive(false)
         coordinator.setOverlayRunning(false)
         detachOverlayView()
         super.onDestroy()
+    }
+
+    private fun registerScreenStateReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        lifecycleOwner?.onPauseAndStop()
+                        coordinator.setOverlayScreenInteractive(false)
+                    }
+                    Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                        lifecycleOwner?.onStartAndResume()
+                        coordinator.setOverlayScreenInteractive(true)
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            screenStateReceiver = receiver
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        screenStateReceiver?.let { receiver ->
+            runCatching { unregisterReceiver(receiver) }
+        }
+        screenStateReceiver = null
     }
 
     private fun attachOverlayView() {
@@ -200,6 +247,7 @@ class NovaOverlayService : Service() {
             private var startWinY = 0f
             private var moved = false
             private var tracker: VelocityTracker? = null
+            private var lastCuePushMs = 0L
 
             override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
                 if (isExpandedState.value) {
@@ -216,6 +264,7 @@ class NovaOverlayService : Service() {
                         startWinX = exactWindowX
                         startWinY = exactWindowY
                         moved = false
+                        lastCuePushMs = 0L
                         tracker?.recycle()
                         tracker = VelocityTracker.obtain().apply { addMovement(ev) }
                         return true
@@ -234,12 +283,17 @@ class NovaOverlayService : Service() {
                             moved = true
                         }
                         if (moved) {
-                            setWindowPositionExact(startWinX + totalDx, startWinY + totalDy)
-                            coordinator.setOverlayDragState(
-                                dragging = true,
-                                deltaX = stepDx,
-                                deltaY = stepDy
-                            )
+                            setWindowPositionExact(startWinX + totalDx, startWinY + totalDy, updateCenterNow = false)
+                            val now = android.os.SystemClock.uptimeMillis()
+                            if (now - lastCuePushMs >= 32L) {
+                                lastCuePushMs = now
+                                publishOverlayCenter()
+                                coordinator.setOverlayDragState(
+                                    dragging = true,
+                                    deltaX = stepDx,
+                                    deltaY = stepDy
+                                )
+                            }
                         }
                         return true
                     }
@@ -247,6 +301,7 @@ class NovaOverlayService : Service() {
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         tracker?.addMovement(ev)
                         coordinator.setOverlayDragState(dragging = false)
+                        publishOverlayCenter()
 
                         if (!moved && ev.actionMasked == MotionEvent.ACTION_UP) {
                             coordinator.triggerAvatarTapReaction()
@@ -342,7 +397,11 @@ class NovaOverlayService : Service() {
         setWindowPositionExact(exactWindowX + dx, exactWindowY + dy)
     }
 
-    private fun setWindowPositionExact(targetX: Float, targetY: Float) {
+    private fun setWindowPositionExact(
+        targetX: Float,
+        targetY: Float,
+        updateCenterNow: Boolean = true
+    ) {
         val container = rootContainer ?: return
         val params = layoutParams ?: return
         val displayMetrics = resources.displayMetrics
@@ -363,7 +422,9 @@ class NovaOverlayService : Service() {
                 windowManager.updateViewLayout(container, params)
             }
         }
-        publishOverlayCenter()
+        if (updateCenterNow) {
+            publishOverlayCenter()
+        }
     }
 
     private fun startFlingGlide(vxPxPerSec: Float, vyPxPerSec: Float) {
@@ -473,17 +534,8 @@ private fun NovaOverlayContent(
 ) {
     val avatarState by coordinator.avatarState.collectAsState()
     val voiceLevel by coordinator.voiceRmsLevel.collectAsState()
-    val isListening by coordinator.isListening.collectAsState()
-    val isSpeaking by coordinator.isSpeaking.collectAsState()
-    val isOnline by coordinator.isOnline.collectAsState()
-    val partialTranscript by coordinator.partialTranscript.collectAsState()
-    val messages by coordinator.messages.collectAsState()
-    val pendingConfirmation by coordinator.pendingConfirmation.collectAsState()
-    val executionProgress by coordinator.executionProgress.collectAsState()
     val demoState by coordinator.demonstrationState.collectAsState()
     val capturedDemoSteps by coordinator.capturedDemonstrationSteps.collectAsState()
-    val liveWorkflowProgress by coordinator.liveWorkflowProgress.collectAsState()
-    val userAssistancePrompt by coordinator.userAssistancePrompt.collectAsState()
     val avatarScreenCue by coordinator.avatarScreenCue.collectAsState()
     val overlayCenterScreen by coordinator.overlayCenterScreen.collectAsState()
     val isOverlayDragging by coordinator.isOverlayDragging.collectAsState()
@@ -526,7 +578,17 @@ private fun NovaOverlayContent(
         return
     }
 
-    // Expanded Compact Floating Conversation Panel
+    // Expanded Compact Floating Conversation Panel (collects panel flows only when expanded)
+    val isListening by coordinator.isListening.collectAsState()
+    val isSpeaking by coordinator.isSpeaking.collectAsState()
+    val isOnline by coordinator.isOnline.collectAsState()
+    val partialTranscript by coordinator.partialTranscript.collectAsState()
+    val messages by coordinator.messages.collectAsState()
+    val pendingConfirmation by coordinator.pendingConfirmation.collectAsState()
+    val executionProgress by coordinator.executionProgress.collectAsState()
+    val liveWorkflowProgress by coordinator.liveWorkflowProgress.collectAsState()
+    val userAssistancePrompt by coordinator.userAssistancePrompt.collectAsState()
+
     var inputText by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 

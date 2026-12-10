@@ -39,6 +39,8 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SwapHoriz
@@ -74,6 +76,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nova.assistant.NovaCoordinator
@@ -120,6 +123,7 @@ fun VoiceModeScreen(
     val hasGeminiAuth by coordinator.hasGeminiAuthConfigured.collectAsState()
     val isOnline by coordinator.isOnline.collectAsState()
     val avatarState by coordinator.avatarState.collectAsState()
+    val isMicMuted by coordinator.isLiveMicMuted.collectAsState()
 
     BackHandler {
         onClose()
@@ -135,34 +139,48 @@ fun VoiceModeScreen(
         }
     }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "voice_halo")
-    val idlePulse by infiniteTransition.animateFloat(
-        initialValue = 0.96f,
-        targetValue = 1.06f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1600, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "idle_pulse"
-    )
+    val needsHaloPulse = liveState == LiveVoiceState.CONNECTING ||
+        liveState == LiveVoiceState.THINKING ||
+        liveState == LiveVoiceState.RECONNECTING
+    val idlePulse = if (needsHaloPulse) {
+        val infiniteTransition = rememberInfiniteTransition(label = "voice_halo")
+        val pulse by infiniteTransition.animateFloat(
+            initialValue = 0.96f,
+            targetValue = 1.06f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1600, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "idle_pulse"
+        )
+        pulse
+    } else {
+        1f
+    }
+
+    val effectiveRms = if (isMicMuted) 0f else rmsLevel.coerceIn(0f, 1f)
     val smoothRms by animateFloatAsState(
-        targetValue = rmsLevel.coerceIn(0f, 1f),
+        targetValue = effectiveRms,
         animationSpec = tween(durationMillis = 85),
         label = "smooth_rms"
     )
     val haloScale = when (liveState) {
-        LiveVoiceState.SPEAKING, LiveVoiceState.LISTENING -> 1f + smoothRms * 0.28f
+        LiveVoiceState.SPEAKING -> 1f + if (isMicMuted) 0.10f else smoothRms * 0.28f
+        LiveVoiceState.LISTENING -> if (isMicMuted) 1f else 1f + smoothRms * 0.28f
         LiveVoiceState.CONNECTING, LiveVoiceState.THINKING, LiveVoiceState.RECONNECTING -> idlePulse
         else -> 1f
     }
 
-    val haloColor = when (liveState) {
-        LiveVoiceState.LISTENING -> NovaEmerald
-        LiveVoiceState.SPEAKING -> NovaCyan
-        LiveVoiceState.CONNECTING, LiveVoiceState.THINKING, LiveVoiceState.RECONNECTING -> NovaIndigo
-        LiveVoiceState.ERROR -> NovaCoral
-        LiveVoiceState.PAUSED -> NovaAmber
-        LiveVoiceState.DISCONNECTED -> NovaTextSecondary
+    val haloColor = when {
+        liveState == LiveVoiceState.ERROR -> NovaCoral
+        liveState == LiveVoiceState.PAUSED -> NovaAmber
+        liveState == LiveVoiceState.SPEAKING -> NovaCyan
+        isMicMuted && liveState == LiveVoiceState.LISTENING -> NovaAmber
+        liveState == LiveVoiceState.LISTENING -> NovaEmerald
+        liveState == LiveVoiceState.CONNECTING ||
+            liveState == LiveVoiceState.THINKING ||
+            liveState == LiveVoiceState.RECONNECTING -> NovaIndigo
+        else -> NovaTextSecondary
     }
 
     Column(
@@ -203,15 +221,19 @@ fun VoiceModeScreen(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = connectionDetail ?: when (liveState) {
-                            LiveVoiceState.LISTENING -> "Live · $activeModel"
-                            LiveVoiceState.SPEAKING -> "Speaking · $activeModel"
-                            LiveVoiceState.THINKING -> "Thinking"
-                            LiveVoiceState.CONNECTING -> "Connecting"
-                            LiveVoiceState.RECONNECTING -> "Reconnecting"
-                            LiveVoiceState.PAUSED -> "Paused"
-                            LiveVoiceState.ERROR -> "Attention needed"
-                            LiveVoiceState.DISCONNECTED -> "Ready"
+                        text = when {
+                            isMicMuted && liveState == LiveVoiceState.SPEAKING -> "Mic Muted · Nova Speaking"
+                            isMicMuted && liveState == LiveVoiceState.LISTENING -> "Mic Muted · Ready"
+                            else -> connectionDetail ?: when (liveState) {
+                                LiveVoiceState.LISTENING -> "Live · $activeModel"
+                                LiveVoiceState.SPEAKING -> "Speaking · $activeModel"
+                                LiveVoiceState.THINKING -> "Thinking"
+                                LiveVoiceState.CONNECTING -> "Connecting"
+                                LiveVoiceState.RECONNECTING -> "Reconnecting"
+                                LiveVoiceState.PAUSED -> "Paused"
+                                LiveVoiceState.ERROR -> "Attention needed"
+                                LiveVoiceState.DISCONNECTED -> "Ready"
+                            }
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = NovaTextPrimary,
@@ -409,16 +431,17 @@ fun VoiceModeScreen(
             val stateHeadline = when (liveState) {
                 LiveVoiceState.DISCONNECTED -> "Tap Start to speak with Nova"
                 LiveVoiceState.CONNECTING -> "Connecting to Nova Live..."
-                LiveVoiceState.LISTENING -> if (sessionMode == VoiceSessionMode.LIVE_TRANSLATOR) {
-                    "Listening for either speaker..."
-                } else {
-                    "Listening — speak naturally"
+                LiveVoiceState.LISTENING -> when {
+                    isMicMuted -> "Mic muted — tap Unmute to speak"
+                    sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Listening for either speaker..."
+                    else -> "Listening — speak naturally"
                 }
                 LiveVoiceState.THINKING -> "Understanding..."
-                LiveVoiceState.SPEAKING -> if (sessionMode == VoiceSessionMode.LIVE_TRANSLATOR) {
-                    "Interpreting live..."
-                } else {
-                    "Nova is speaking (speak or tap to interrupt)"
+                LiveVoiceState.SPEAKING -> when {
+                    isMicMuted && sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Interpreting (mic muted)"
+                    isMicMuted -> "Nova is speaking (mic muted)"
+                    sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Interpreting live..."
+                    else -> "Nova is speaking (speak or tap to interrupt)"
                 }
                 LiveVoiceState.PAUSED -> "Session paused"
                 LiveVoiceState.RECONNECTING -> "Reconnecting..."
@@ -428,8 +451,13 @@ fun VoiceModeScreen(
             Text(
                 text = stateHeadline,
                 style = MaterialTheme.typography.titleMedium,
-                color = NovaTextPrimary,
-                fontWeight = FontWeight.SemiBold
+                color = if (isMicMuted && (liveState == LiveVoiceState.LISTENING || liveState == LiveVoiceState.SPEAKING)) {
+                    NovaAmber
+                } else {
+                    NovaTextPrimary
+                },
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center
             )
         }
 
@@ -479,7 +507,7 @@ fun VoiceModeScreen(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Bottom Controls Dock: Pause/Resume | Interrupt | End Session
+        // Bottom Controls Dock: Mute Mic | Pause/Resume | Interrupt | End Session
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = NovaSurface,
@@ -491,11 +519,48 @@ fun VoiceModeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 12.dp)
+                    .padding(horizontal = 8.dp, vertical = 12.dp)
             ) {
-                // Pause / Resume / Start
                 val isPaused = liveState == LiveVoiceState.PAUSED
                 val isDisconnectedOrError = liveState == LiveVoiceState.DISCONNECTED || liveState == LiveVoiceState.ERROR
+                val canMuteToggle = !isDisconnectedOrError
+
+                // Mute / Unmute user microphone without interrupting Nova's speech output
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    IconButton(
+                        onClick = { coordinator.toggleLiveMicMuted() },
+                        enabled = canMuteToggle,
+                        modifier = Modifier
+                            .size(50.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    !canMuteToggle -> NovaSurfaceElevated
+                                    isMicMuted -> NovaCoral.copy(alpha = 0.24f)
+                                    else -> NovaSurfaceElevated
+                                }
+                            )
+                            .alpha(if (canMuteToggle) 1f else 0.45f)
+                    ) {
+                        Icon(
+                            imageVector = if (isMicMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                            contentDescription = if (isMicMuted) "Unmute microphone" else "Mute microphone",
+                            tint = when {
+                                !canMuteToggle -> NovaTextSecondary
+                                isMicMuted -> NovaCoral
+                                else -> NovaCyan
+                            }
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = if (isMicMuted) "Muted" else "Mute",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (canMuteToggle && isMicMuted) NovaCoral else NovaTextSecondary
+                    )
+                }
+
+                // Pause / Resume / Start entire live session
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     IconButton(
                         onClick = {
@@ -506,7 +571,7 @@ fun VoiceModeScreen(
                             }
                         },
                         modifier = Modifier
-                            .size(54.dp)
+                            .size(50.dp)
                             .clip(CircleShape)
                             .background(
                                 when {
@@ -518,13 +583,13 @@ fun VoiceModeScreen(
                     ) {
                         Icon(
                             imageVector = when {
-                                isPaused || isDisconnectedOrError -> Icons.Default.Mic
-                                else -> Icons.Default.MicOff
+                                isPaused || isDisconnectedOrError -> Icons.Default.PlayArrow
+                                else -> Icons.Default.Pause
                             },
                             contentDescription = when {
-                                isPaused -> "Resume voice"
-                                isDisconnectedOrError -> "Start voice"
-                                else -> "Pause voice"
+                                isPaused -> "Resume session"
+                                isDisconnectedOrError -> "Start voice session"
+                                else -> "Pause session"
                             },
                             tint = if (isPaused || isDisconnectedOrError) Color(0xFF04101A) else NovaAmber
                         )
@@ -548,7 +613,7 @@ fun VoiceModeScreen(
                         onClick = { coordinator.interruptLiveVoice() },
                         enabled = canInterrupt,
                         modifier = Modifier
-                            .size(54.dp)
+                            .size(50.dp)
                             .clip(CircleShape)
                             .background(if (canInterrupt) NovaAmber.copy(alpha = 0.22f) else NovaSurfaceElevated)
                             .alpha(if (canInterrupt) 1f else 0.45f)
@@ -572,7 +637,7 @@ fun VoiceModeScreen(
                     IconButton(
                         onClick = onClose,
                         modifier = Modifier
-                            .size(54.dp)
+                            .size(50.dp)
                             .clip(CircleShape)
                             .background(NovaCoral)
                     ) {

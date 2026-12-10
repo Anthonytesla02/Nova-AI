@@ -131,12 +131,12 @@ class AndroidLiveAudioEngine(private val context: Context) {
         audioTrack = track
 
         // 2. Setup 16kHz PCM16 Mono Input Recorder (VOICE_COMMUNICATION enables HAL AEC against playback)
-        val frameBytes = 1280 // 40ms @ 16kHz * 2 bytes
+        val frameBytes = 1920 // 60ms @ 16kHz * 2 bytes (lower Base64/WebSocket wakeups without hurting VAD latency)
         val inMinBuf = AudioRecord.getMinBufferSize(
             GeminiLiveProtocol.INPUT_SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(frameBytes * 4)
+        ).coerceAtLeast(frameBytes * 3)
 
         val record = AudioRecord(
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
@@ -166,16 +166,26 @@ class AndroidLiveAudioEngine(private val context: Context) {
 
         captureJob = engineScope.launch {
             val buffer = ByteArray(frameBytes)
+            var lastMeterEmitMs = 0L
+            var lastMeterValue = 0f
             while (isActive) {
                 val read = runCatching { record.read(buffer, 0, buffer.size) }.getOrElse { -1 }
                 if (read > 0) {
                     if (isMicSendingPaused) {
-                        onMicLevelUpdated?.invoke(0f)
+                        if (lastMeterValue != 0f) {
+                            lastMeterValue = 0f
+                            onMicLevelUpdated?.invoke(0f)
+                        }
                         continue
                     }
                     val copy = buffer.copyOf(read)
                     val rms = computeNormalizedRms(copy, read)
-                    onMicLevelUpdated?.invoke(rms)
+                    val now = System.currentTimeMillis()
+                    if (now - lastMeterEmitMs >= 85L || kotlin.math.abs(rms - lastMeterValue) >= 0.045f) {
+                        lastMeterEmitMs = now
+                        lastMeterValue = rms
+                        onMicLevelUpdated?.invoke(rms)
+                    }
                     onAudioChunkCaptured?.invoke(copy, rms)
                 } else if (read < 0) {
                     onAudioError?.invoke("Microphone stream interrupted (code $read).")
@@ -227,8 +237,9 @@ class AndroidLiveAudioEngine(private val context: Context) {
     }
 
     fun setMicPaused(paused: Boolean) {
+        val changed = isMicSendingPaused != paused
         isMicSendingPaused = paused
-        if (paused) {
+        if (paused && changed) {
             onMicLevelUpdated?.invoke(0f)
         }
     }
