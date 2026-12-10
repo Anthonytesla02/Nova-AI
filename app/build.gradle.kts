@@ -45,19 +45,23 @@ fun ensureSherpaOnnxWakeWordAssets(projectDir: File, offline: Boolean) {
     }
 
     val kwsDir = File(projectDir, "src/main/assets/kws").apply { mkdirs() }
-    val requiredModelFiles = listOf(
-        "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
-        "decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
-        "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
+    val expectedModelHashes = mapOf(
+        "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx" to "1e721676515bcd42a186979733981213c66c80db680e1cc582dfedf3be76e678",
+        "decoder-epoch-12-avg-2-chunk-16-left-64.onnx" to "f61ebd3eed3773a44d088d53dfae92dbb6aec4839f4dcaee2d402414741663a3",
+        "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx" to "eae9da0c7e1e6c6a3f4cc42d167899c388f6c6701b94cb96320e4f55df79624c"
     )
-    if (requiredModelFiles.any { !File(kwsDir, it).exists() }) {
+    val needsModelRefresh = expectedModelHashes.any { (fileName, expectedSha) ->
+        val f = File(kwsDir, fileName)
+        !f.exists() || sha256Hex(f) != expectedSha
+    }
+    if (needsModelRefresh) {
         if (offline) {
-            throw GradleException("Missing quantized sherpa-onnx KWS model assets in $kwsDir while offline.")
+            throw GradleException("Missing or outdated sherpa-onnx KWS model assets in $kwsDir while offline.")
         }
-        val modelUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile.tar.bz2"
-        val modelSha256 = "2e6ac2577310bfa2f4b6b5fab0478b868c9d0b2cb2c51b3e13b50581b588864d"
+        val modelUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
+        val modelSha256 = "f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a"
         val buildTmpDir = File(projectDir, "build/sherpa-kws-tmp").apply { mkdirs() }
-        val archiveFile = File(buildTmpDir, "gigaspeech-mobile.tar.bz2")
+        val archiveFile = File(buildTmpDir, "gigaspeech-std.tar.bz2")
         if (!archiveFile.exists() || sha256Hex(archiveFile) != modelSha256) {
             URI(modelUrl).toURL().openStream().use { input ->
                 archiveFile.outputStream().use { output -> input.copyTo(output) }
@@ -74,13 +78,17 @@ fun ensureSherpaOnnxWakeWordAssets(projectDir: File, offline: Boolean) {
         if (extractProc.waitFor() != 0) {
             throw GradleException("Failed to extract sherpa-onnx KWS model archive via tar -xjf.")
         }
-        val extractedRoot = File(buildTmpDir, "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile")
-        requiredModelFiles.forEach { fileName ->
+        val extractedRoot = File(buildTmpDir, "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01")
+        expectedModelHashes.forEach { (fileName, expectedSha) ->
             val src = File(extractedRoot, fileName)
             if (!src.exists()) {
                 throw GradleException("Expected $fileName inside extracted KWS model archive.")
             }
-            src.copyTo(File(kwsDir, fileName), overwrite = true)
+            val dest = File(kwsDir, fileName)
+            src.copyTo(dest, overwrite = true)
+            if (sha256Hex(dest) != expectedSha) {
+                throw GradleException("Copied $fileName failed SHA-256 verification.")
+            }
         }
     }
 }

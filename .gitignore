@@ -17,4 +17,4 @@ captures/
 .cxx/
 app/libs/*.aar
 app/src/main/assets/kws/*.onnx
-
+public/assets/aistudio/

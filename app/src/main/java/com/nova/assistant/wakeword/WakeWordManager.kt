@@ -11,6 +11,7 @@ import com.nova.assistant.domain.VoiceSessionMode
 import com.nova.assistant.util.PermissionHelper
 import com.nova.assistant.voice.GeminiLiveVoiceProvider
 import com.nova.assistant.voice.NovaTextToSpeech
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,6 +25,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -43,7 +46,10 @@ class WakeWordManager(
     private val onWakeVisualFeedback: (isForeground: Boolean) -> Unit,
     private val onRequestOpenVoiceUiIfForeground: () -> Unit
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val managerExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        onServiceError(throwable.localizedMessage ?: "Unexpected wake-word error.")
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + managerExceptionHandler)
     private val handoffMutex = Mutex()
 
     val audioProcessor = WakeWordAudioProcessor()
@@ -67,6 +73,11 @@ class WakeWordManager(
 
     @Volatile
     private var manualExternalVoiceActive = false
+
+    @Volatile
+    private var isConnectingLiveFromWake = false
+
+    private val isEndingConversation = AtomicBoolean(false)
 
     private var handoffJob: Job? = null
     private var timeoutMonitorJob: Job? = null
@@ -116,8 +127,13 @@ class WakeWordManager(
                 if (previousLiveState != LiveVoiceState.DISCONNECTED &&
                     liveState == LiveVoiceState.DISCONNECTED
                 ) {
-                    handleLiveVoiceSessionEnded()
-                } else if (liveState == LiveVoiceState.ERROR && handsFreeWakeSessionActive) {
+                    if (!isEndingConversation.get()) {
+                        handleLiveVoiceSessionEnded()
+                    }
+                } else if (liveState == LiveVoiceState.ERROR &&
+                    handsFreeWakeSessionActive &&
+                    !isConnectingLiveFromWake
+                ) {
                     val err = liveVoiceProvider.errorMessage.value
                         ?: "Nova Live encountered a connection error."
                     endConversationAndReturnIfEnabled(spokenNotice = err, waitShortErrorMs = true)
@@ -133,6 +149,24 @@ class WakeWordManager(
 
     fun setAppForeground(foreground: Boolean) {
         isAppForeground = foreground
+    }
+
+    suspend fun handleStartupRecoveryIfNeeded(): Boolean {
+        if (!WakeWordBootGuard.consumeInterruptedAttemptOnStartup(context)) {
+            return false
+        }
+        settingsRepository.setWakeWordEnabled(false)
+        updateStatus {
+            copy(
+                state = WakeWordState.ERROR,
+                errorMessage = "Wake-word standby was paused after an unexpected audio interruption so Nova could open safely. Tap Retry to re-enable.",
+                statusMessage = "Standby paused after interruption",
+                timeoutPhase = WakeWordTimeoutPhase.NONE,
+                serviceRunning = false,
+                micHardwareReleased = true
+            )
+        }
+        return true
     }
 
     fun startWakeWordStandby(): Boolean {
@@ -160,6 +194,7 @@ class WakeWordManager(
             return false
         }
 
+        isEndingConversation.set(false)
         scope.launch {
             settingsRepository.setWakeWordEnabled(true)
         }
@@ -185,6 +220,7 @@ class WakeWordManager(
             )
         }
 
+        WakeWordBootGuard.markAttemptStarted(context)
         val started = WakeWordService.startStandby(context)
         if (started.isFailure) {
             val err = started.exceptionOrNull()?.localizedMessage
@@ -200,6 +236,9 @@ class WakeWordManager(
         timeoutMonitorJob?.cancel()
         timeoutController.stopMonitoring()
         handsFreeWakeSessionActive = false
+        isConnectingLiveFromWake = false
+        isEndingConversation.set(false)
+        WakeWordBootGuard.markCleared(context)
         settingsRepository.setWakeWordEnabled(false)
         WakeWordService.stopStandby(context)
         updateStatus {
@@ -299,6 +338,7 @@ class WakeWordManager(
         timeoutController.stopMonitoring()
         handsFreeWakeSessionActive = false
         manualExternalVoiceActive = false
+        isEndingConversation.set(false)
         updateStatus {
             copy(
                 state = WakeWordState.LISTENING,
@@ -316,6 +356,8 @@ class WakeWordManager(
         timeoutMonitorJob?.cancel()
         timeoutController.stopMonitoring()
         handsFreeWakeSessionActive = false
+        isConnectingLiveFromWake = false
+        WakeWordBootGuard.markCleared(context)
         updateStatus {
             copy(
                 state = WakeWordState.ERROR,
@@ -347,8 +389,10 @@ class WakeWordManager(
                     )
                 }
 
-                // Extra lockstep verification: guarantee standby service mic is stopped/released
-                WakeWordService.getActiveService()?.pauseCaptureBlocking()
+                // Extra lockstep verification on IO dispatcher: guarantee standby service mic is released cleanly
+                withContext(Dispatchers.IO) {
+                    WakeWordService.getActiveService()?.pauseCaptureBlocking()
+                }
                 onWakeVisualFeedback(isAppForeground)
 
                 handoffJob?.cancel()
@@ -379,21 +423,26 @@ class WakeWordManager(
             onRequestOpenVoiceUiIfForeground()
         }
 
-        startLiveConversationFromWake()
-
-        // Wait up to 12 seconds for Gemini Live WebSocket SetupComplete -> LISTENING
-        val startMs = System.currentTimeMillis()
         var connected = false
-        while (System.currentTimeMillis() - startMs < 12_000L) {
-            val state = liveVoiceProvider.liveVoiceState.value
-            if (state == LiveVoiceState.LISTENING || state == LiveVoiceState.SPEAKING) {
-                connected = true
-                break
+        isConnectingLiveFromWake = true
+        try {
+            startLiveConversationFromWake()
+
+            // Wait up to 12 seconds for Gemini Live WebSocket SetupComplete -> LISTENING
+            val startMs = System.currentTimeMillis()
+            while (System.currentTimeMillis() - startMs < 12_000L) {
+                val state = liveVoiceProvider.liveVoiceState.value
+                if (state == LiveVoiceState.LISTENING || state == LiveVoiceState.SPEAKING) {
+                    connected = true
+                    break
+                }
+                if (state == LiveVoiceState.ERROR || state == LiveVoiceState.DISCONNECTED) {
+                    break
+                }
+                delay(100L)
             }
-            if (state == LiveVoiceState.ERROR || state == LiveVoiceState.DISCONNECTED) {
-                break
-            }
-            delay(100L)
+        } finally {
+            isConnectingLiveFromWake = false
         }
 
         if (!connected) {
@@ -500,7 +549,7 @@ class WakeWordManager(
                 timeoutMs = 3_000L
             )
             if (!spokeTts && playFallbackChime) {
-                playSoftChimeSync()
+                playSoftChime()
             }
             // Brief acoustic tail settle so room reverb clears before Gemini mic resumes
             delay(220L)
@@ -513,31 +562,35 @@ class WakeWordManager(
         spokenNotice: String?,
         waitShortErrorMs: Boolean
     ) {
+        if (!isEndingConversation.compareAndSet(false, true)) return
         timeoutMonitorJob?.cancel()
         timeoutController.stopMonitoring()
         val wasWakeSession = handsFreeWakeSessionActive
         handsFreeWakeSessionActive = false
 
         scope.launch {
-            val novaSettings = settingsRepository.settingsFlow.first()
-            if (!spokenNotice.isNullOrBlank()) {
-                liveVoiceProvider.setSystemAckSuppressed(true)
-                audioProcessor.suppressForMs(2_800L)
-                textToSpeech.speakAndAwait(
-                    text = spokenNotice,
-                    speechRate = novaSettings.ttsSpeechRate,
-                    pitch = novaSettings.ttsPitch,
-                    timeoutMs = 3_200L
-                )
-            }
-            if (waitShortErrorMs) {
-                delay(180L)
-            }
-            endLiveConversation()
-            // handleLiveVoiceSessionEnded() will run via state observation, or ensure fallback transition:
-            if (wasWakeSession) {
-                delay(140L)
-                restoreStandbyIfConfigured()
+            try {
+                val novaSettings = settingsRepository.settingsFlow.first()
+                if (!spokenNotice.isNullOrBlank()) {
+                    liveVoiceProvider.setSystemAckSuppressed(true)
+                    audioProcessor.suppressForMs(2_800L)
+                    textToSpeech.speakAndAwait(
+                        text = spokenNotice,
+                        speechRate = novaSettings.ttsSpeechRate,
+                        pitch = novaSettings.ttsPitch,
+                        timeoutMs = 3_200L
+                    )
+                }
+                if (waitShortErrorMs) {
+                    delay(180L)
+                }
+                endLiveConversation()
+                if (wasWakeSession) {
+                    delay(140L)
+                    restoreStandbyIfConfigured()
+                }
+            } finally {
+                isEndingConversation.set(false)
             }
         }
     }
@@ -605,19 +658,20 @@ class WakeWordManager(
         }
     }
 
-    private fun playSoftChimeSync() {
-        runCatching {
-            val sampleRate = 24_000
-            val durationSamples = sampleRate / 6 // ~166 ms two-note chime
-            val samples = ShortArray(durationSamples)
-            val half = durationSamples / 2
-            for (i in 0 until durationSamples) {
-                val freq = if (i < half) 659.25 else 880.0
-                val localIdx = if (i < half) i else (i - half)
-                val env = sin((localIdx.toDouble() / half) * PI)
-                samples[i] = (sin(2.0 * PI * freq * i / sampleRate) * 7200.0 * env).toInt().toShort()
-            }
-            val track = AudioTrack.Builder()
+    private suspend fun playSoftChime() = withContext(Dispatchers.IO) {
+        val sampleRate = 24_000
+        val durationSamples = sampleRate / 6 // ~166 ms two-note chime
+        val samples = ShortArray(durationSamples)
+        val half = durationSamples / 2
+        for (i in 0 until durationSamples) {
+            val freq = if (i < half) 659.25 else 880.0
+            val localIdx = if (i < half) i else (i - half)
+            val env = sin((localIdx.toDouble() / half) * PI)
+            samples[i] = (sin(2.0 * PI * freq * i / sampleRate) * 7200.0 * env).toInt().toShort()
+        }
+        var track: AudioTrack? = null
+        try {
+            track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
@@ -636,9 +690,14 @@ class WakeWordManager(
                 .build()
             track.write(samples, 0, samples.size)
             track.play()
-            Thread.sleep(190L)
-            track.stop()
-            track.release()
+            delay(190L)
+        } catch (_: Throwable) {
+            // Chime playback is best-effort
+        } finally {
+            runCatching {
+                track?.stop()
+                track?.release()
+            }
         }
     }
 

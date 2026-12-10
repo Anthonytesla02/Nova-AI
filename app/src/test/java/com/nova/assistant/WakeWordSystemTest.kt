@@ -3,6 +3,7 @@ package com.nova.assistant
 import com.nova.assistant.data.preferences.NovaSettings
 import com.nova.assistant.wakeword.TimeoutAction
 import com.nova.assistant.wakeword.WakeWordAudioProcessor
+import com.nova.assistant.wakeword.WakeWordBootRecoveryPolicy
 import com.nova.assistant.wakeword.WakeWordKeywordEncoder
 import com.nova.assistant.wakeword.WakeWordSensitivity
 import com.nova.assistant.wakeword.WakeWordSettings
@@ -204,5 +205,14 @@ class WakeWordSystemTest {
         assertEquals(WakeWordSettings.MAX_CONVERSATION_TIMEOUT_SEC, clamped.conversationTimeoutSec)
         assertFalse(clamped.returnToStandbyAfterConversation)
         assertFalse(clamped.speakTimeoutClosingAck)
+    }
+
+    @Test
+    fun bootRecoveryPolicyFlagsInterruptedStartupOnlyWhenLeftStarting() {
+        assertTrue(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(WakeWordBootRecoveryPolicy.STATE_STARTING))
+        assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(WakeWordBootRecoveryPolicy.STATE_HEALTHY))
+        assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(WakeWordBootRecoveryPolicy.STATE_IDLE))
+        assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(null))
+        assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash("UNKNOWN"))
     }
 }

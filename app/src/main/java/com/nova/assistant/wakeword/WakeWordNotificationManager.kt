@@ -113,7 +113,9 @@ class WakeWordNotificationManager(private val context: Context) {
     }
 
     fun updateNotification(snapshot: WakeWordStatusSnapshot) {
-        manager.notify(NOTIFICATION_ID, buildNotification(snapshot))
+        runCatching {
+            manager.notify(NOTIFICATION_ID, buildNotification(snapshot))
+        }
     }
 
     companion object {

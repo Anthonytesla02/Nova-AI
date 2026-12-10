@@ -68,6 +68,7 @@ import com.nova.assistant.wakeword.WakeWordManager
 import com.nova.assistant.wakeword.WakeWordSensitivity
 import com.nova.assistant.wakeword.WakeWordState
 import com.nova.assistant.wakeword.WakeWordStatusSnapshot
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -98,7 +99,13 @@ class NovaCoordinator(
     val demonstrationRecorder: DemonstrationRecorder,
     val workflowEngine: WorkflowEngine
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val coordinatorExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        _isThinking.value = false
+        _isLoadingModels.value = false
+        _isAnalyzingDemo.value = false
+        _errorBanner.value = throwable.localizedMessage ?: "An unexpected error occurred."
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + coordinatorExceptionHandler)
 
     val liveVoiceProvider: GeminiLiveVoiceProvider by lazy {
         GeminiLiveVoiceProvider(context) { cmd ->
@@ -619,13 +626,18 @@ class NovaCoordinator(
     fun onHostAppForegrounded() {
         wakeWordManager.setAppForeground(true)
         refreshPermissions()
-        val s = settings.value
-        if (s.wakeWordEnabled &&
-            _permissions.value.microphoneGranted &&
-            wakeWordManager.status.value.state == WakeWordState.DISABLED &&
-            liveVoiceState.value == LiveVoiceState.DISCONNECTED
-        ) {
-            wakeWordManager.startWakeWordStandby()
+        scope.launch {
+            if (wakeWordManager.handleStartupRecoveryIfNeeded()) {
+                return@launch
+            }
+            val s = settingsRepository.settingsFlow.first()
+            if (s.wakeWordEnabled &&
+                _permissions.value.microphoneGranted &&
+                wakeWordManager.status.value.state == WakeWordState.DISABLED &&
+                liveVoiceState.value == LiveVoiceState.DISCONNECTED
+            ) {
+                wakeWordManager.startWakeWordStandby()
+            }
         }
     }
 

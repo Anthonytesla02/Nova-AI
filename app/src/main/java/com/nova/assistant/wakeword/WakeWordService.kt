@@ -15,6 +15,7 @@ import android.os.Process
 import androidx.core.app.ServiceCompat
 import com.nova.assistant.NovaApplication
 import com.nova.assistant.util.PermissionHelper
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,6 +23,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -36,7 +39,17 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class WakeWordService : Service() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val captureLifecycleMutex = Mutex()
+    private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        shouldCapture.set(false)
+        if (::wakeWordManager.isInitialized) {
+            wakeWordManager.onServiceError(
+                throwable.localizedMessage ?: "Unexpected error in wake-word standby service."
+            )
+        }
+        runCatching { stopSelf() }
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + serviceExceptionHandler)
     private val engineLock = Any()
     private val recordLock = Any()
 
@@ -96,6 +109,7 @@ class WakeWordService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP_STANDBY -> {
+                WakeWordBootGuard.markCleared(this)
                 serviceScope.launch {
                     wakeWordManager.disableWakeWordStandby()
                 }
@@ -104,7 +118,11 @@ class WakeWordService : Service() {
             }
 
             ACTION_PAUSE_MIC -> {
-                pauseCaptureBlocking()
+                serviceScope.launch {
+                    captureLifecycleMutex.withLock {
+                        pauseCaptureBlocking()
+                    }
+                }
             }
 
             ACTION_RESUME_STANDBY -> {
@@ -115,7 +133,7 @@ class WakeWordService : Service() {
                 startOrResumeCapture()
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -127,7 +145,10 @@ class WakeWordService : Service() {
         synchronized(engineLock) {
             runCatching { engine.release() }
         }
-        wakeWordManager.onServiceUnbound(this)
+        WakeWordBootGuard.markCleared(this)
+        if (::wakeWordManager.isInitialized) {
+            wakeWordManager.onServiceUnbound(this)
+        }
         activeInstance.compareAndSet(this, null)
         serviceScope.cancel()
         super.onDestroy()
@@ -141,33 +162,34 @@ class WakeWordService : Service() {
         }
 
         serviceScope.launch {
-            val latestSettings = wakeWordManager.currentSettings()
-            activeSettings = latestSettings
-            wakeWordManager.audioProcessor.updateSettings(
-                sensitivity = latestSettings.sensitivity,
-                cooldownMs = latestSettings.cooldownMs
-            )
+            captureLifecycleMutex.withLock {
+                WakeWordBootGuard.markAttemptStarted(this@WakeWordService)
+                val latestSettings = wakeWordManager.currentSettings()
+                activeSettings = latestSettings
+                wakeWordManager.audioProcessor.updateSettings(
+                    sensitivity = latestSettings.sensitivity,
+                    cooldownMs = latestSettings.cooldownMs
+                )
 
-            // Ensure any previous AudioRecord loop is completely torn down first
-            pauseCaptureBlocking()
+                // Ensure any previous AudioRecord loop is completely torn down first
+                pauseCaptureBlocking()
 
-            val initResult = synchronized(engineLock) {
-                if (!engine.isInitialized()) {
-                    // Blocking/synchronized init happens on Dispatchers.IO inside suspend wrapper below
-                    null
+                val needsInit = synchronized(engineLock) { !engine.isInitialized() }
+                val initResult = if (needsInit) {
+                    engine.initialize(latestSettings)
                 } else {
                     Result.success(Unit)
                 }
-            } ?: engine.initialize(latestSettings)
 
-            if (initResult.isFailure) {
-                val msg = initResult.exceptionOrNull()?.localizedMessage
-                    ?: "Failed to initialize offline wake-word engine."
-                wakeWordManager.onServiceError(msg)
-                return@launch
+                if (initResult.isFailure) {
+                    val msg = initResult.exceptionOrNull()?.localizedMessage
+                        ?: "Failed to initialize offline wake-word engine."
+                    wakeWordManager.onServiceError(msg)
+                    return@withLock
+                }
+
+                startCaptureThread(latestSettings)
             }
-
-            startCaptureThread(latestSettings)
         }
     }
 
@@ -184,21 +206,26 @@ class WakeWordService : Service() {
             return
         }
         serviceScope.launch {
-            pauseCaptureBlocking()
-            val initResult = engine.initialize(newSettings)
-            if (initResult.isFailure) {
-                val msg = initResult.exceptionOrNull()?.localizedMessage
-                    ?: "Could not apply new wake-word sensitivity."
-                wakeWordManager.onServiceError(msg)
-                return@launch
-            }
-            if (wakeWordManager.status.value.state in setOf(
-                    WakeWordState.STARTING,
-                    WakeWordState.LISTENING,
-                    WakeWordState.RETURNING_TO_STANDBY
-                )
-            ) {
-                startCaptureThread(newSettings)
+            captureLifecycleMutex.withLock {
+                WakeWordBootGuard.markAttemptStarted(this@WakeWordService)
+                pauseCaptureBlocking()
+                val initResult = engine.initialize(newSettings)
+                if (initResult.isFailure) {
+                    val msg = initResult.exceptionOrNull()?.localizedMessage
+                        ?: "Could not apply new wake-word sensitivity."
+                    wakeWordManager.onServiceError(msg)
+                    return@withLock
+                }
+                if (wakeWordManager.status.value.state in setOf(
+                        WakeWordState.STARTING,
+                        WakeWordState.LISTENING,
+                        WakeWordState.RETURNING_TO_STANDBY
+                    )
+                ) {
+                    startCaptureThread(newSettings)
+                } else {
+                    WakeWordBootGuard.markCleared(this@WakeWordService)
+                }
             }
         }
     }
@@ -229,11 +256,14 @@ class WakeWordService : Service() {
         }
         captureThread = null
         captureLatch = null
-        wakeWordManager.markMicHardwareReleased(true)
+        if (::wakeWordManager.isInitialized) {
+            wakeWordManager.markMicHardwareReleased(true)
+        }
     }
 
     private fun stopStandbyInternal(clearStateToDisabled: Boolean) {
         pauseCaptureBlocking()
+        WakeWordBootGuard.markCleared(this)
         if (clearStateToDisabled) {
             wakeWordManager.onServiceStoppedCleanly()
         }
@@ -290,6 +320,8 @@ class WakeWordService : Service() {
                 val pcmShortBuffer = ShortArray(frameSamples)
                 val normalizedFloatBuffer = FloatArray(frameSamples)
                 val processor = wakeWordManager.audioProcessor
+                val loopStartedAtMs = System.currentTimeMillis()
+                var healthyConfirmed = false
 
                 while (shouldCapture.get()) {
                     val read = createdRecord.read(pcmShortBuffer, 0, frameSamples, AudioRecord.READ_BLOCKING)
@@ -297,6 +329,11 @@ class WakeWordService : Service() {
 
                     if (read > 0) {
                         val nowMs = System.currentTimeMillis()
+                        if (!healthyConfirmed && nowMs - loopStartedAtMs >= 2_500L) {
+                            healthyConfirmed = true
+                            WakeWordBootGuard.markHealthy(this@WakeWordService)
+                        }
+
                         val rms = processor.normalizePcm16(pcmShortBuffer, read, normalizedFloatBuffer)
                         if (!processor.shouldProcessFrame(rms, nowMs)) {
                             continue
@@ -313,6 +350,7 @@ class WakeWordService : Service() {
                         }
 
                         if (detected != null && processor.shouldAcceptDetection(detected, nowMs)) {
+                            WakeWordBootGuard.markHealthy(this@WakeWordService)
                             processor.recordAcceptedDetection(nowMs)
                             shouldCapture.set(false)
                             synchronized(recordLock) {
@@ -395,6 +433,7 @@ class WakeWordService : Service() {
         }
 
         fun stopStandby(context: Context) {
+            WakeWordBootGuard.markCleared(context)
             activeInstance.get()?.pauseCaptureBlocking()
             context.stopService(Intent(context, WakeWordService::class.java))
         }

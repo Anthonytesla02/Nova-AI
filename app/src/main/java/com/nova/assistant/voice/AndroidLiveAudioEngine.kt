@@ -15,6 +15,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import com.nova.assistant.domain.LiveAudioOutputMode
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -35,7 +36,12 @@ import kotlin.math.sqrt
 class AndroidLiveAudioEngine(private val context: Context) {
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val engineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        runCatching {
+            onAudioError?.invoke(throwable.localizedMessage ?: "Audio engine error.")
+        }
+    }
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + engineExceptionHandler)
 
     private val lock = Any()
     private var audioRecord: AudioRecord? = null

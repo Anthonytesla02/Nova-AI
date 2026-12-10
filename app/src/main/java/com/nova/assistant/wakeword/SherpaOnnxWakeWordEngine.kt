@@ -81,6 +81,20 @@ class SherpaOnnxWakeWordEngine(
                     config = kwsConfig
                 )
 
+                // Warm up and validate the ONNX encoder/decoder/joiner pipeline on a throwaway stream
+                // before opening live microphone hardware.
+                val warmupStream = createdSpotter.createStream()
+                try {
+                    val silentChunk = FloatArray(WakeWordAudioProcessor.SAMPLE_RATE_HZ / 2) // 0.5s > T=45 frames
+                    warmupStream.acceptWaveform(silentChunk, WakeWordAudioProcessor.SAMPLE_RATE_HZ)
+                    while (createdSpotter.isReady(warmupStream)) {
+                        createdSpotter.decode(warmupStream)
+                    }
+                    createdSpotter.getResult(warmupStream)
+                } finally {
+                    runCatching { warmupStream.release() }
+                }
+
                 val customPhrase = settings.wakePhrase.trim()
                 val createdStream = if (customPhrase.equals(WakeWordSettings.DEFAULT_WAKE_PHRASE, ignoreCase = true) ||
                     customPhrase.isEmpty()

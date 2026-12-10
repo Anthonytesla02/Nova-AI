@@ -11,6 +11,7 @@ import com.nova.assistant.domain.TranslatorDetectionState
 import com.nova.assistant.domain.VoiceSessionMode
 import com.nova.assistant.domain.VoiceTranscriptEntry
 import com.nova.assistant.domain.VoiceTranscriptSpeaker
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,7 +50,15 @@ class GeminiLiveVoiceProvider(
     context: Context,
     private val onExecuteDeviceCommand: suspend (String) -> String
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val liveExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (!endedExplicitly) {
+            audioEngine.stopAll()
+            _errorMessage.value = throwable.localizedMessage ?: "Unexpected Gemini Live error."
+            _connectionDetail.value = "Connection error"
+            _liveVoiceState.value = LiveVoiceState.ERROR
+        }
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + liveExceptionHandler)
     private val audioEngine = AndroidLiveAudioEngine(context.applicationContext)
 
     private val httpClient = OkHttpClient.Builder()
