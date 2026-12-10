@@ -112,9 +112,6 @@ class GeminiLiveVoiceProvider(
     private var endedExplicitly = true
 
     @Volatile
-    private var consecutiveHighMicFrames = 0
-
-    @Volatile
     private var reconnectAttempts = 0
 
     private val attemptedModels = mutableSetOf<String>()
@@ -143,20 +140,16 @@ class GeminiLiveVoiceProvider(
         audioEngine.onAudioChunkCaptured = { pcmBytes, rms ->
             val ws = activeWebSocket
             if (ws != null && setupCompleted && !isPaused && !endedExplicitly) {
-                if (isModelAudioPlaying && rms > 0.34f) {
-                    consecutiveHighMicFrames++
-                    if (consecutiveHighMicFrames >= 4) {
-                        consecutiveHighMicFrames = 0
-                        audioEngine.flushPlayback()
-                        if (_liveVoiceState.value == LiveVoiceState.SPEAKING) {
-                            _liveVoiceState.value = LiveVoiceState.LISTENING
-                        }
-                    }
+                val isSpeakerphoneBleedWindow =
+                    audioEngine.isPlaybackOrTailActive() && !audioEngine.hasExternalHeadsetConnected()
+                val outboundBytes = if (isSpeakerphoneBleedWindow && rms < 0.24f) {
+                    // Send silent PCM for quiet loudspeaker echo tail so server VAD only triggers on real near-field barge-in speech
+                    ByteArray(pcmBytes.size)
                 } else {
-                    consecutiveHighMicFrames = 0
+                    pcmBytes
                 }
 
-                val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
+                val b64 = Base64.encodeToString(outboundBytes, Base64.NO_WRAP)
                 ws.send(GeminiLiveProtocol.buildRealtimeAudioFrame(b64))
             }
         }
@@ -245,7 +238,6 @@ class GeminiLiveVoiceProvider(
 
     fun interruptResponse() {
         audioEngine.flushPlayback()
-        consecutiveHighMicFrames = 0
         if (!endedExplicitly && setupCompleted) {
             _liveVoiceState.value = if (isPaused) LiveVoiceState.PAUSED else LiveVoiceState.LISTENING
         }
@@ -469,16 +461,19 @@ class GeminiLiveVoiceProvider(
                     if (isLikelySelfEcho(event.text, config.mode)) continue
                     upsertTranscript(
                         isUserInput = true,
-                        text = event.text,
+                        rawText = event.text,
                         isFinished = event.isFinished,
                         mode = config.mode,
                         languageHint = event.languageCode
                     )
                     if (config.mode == VoiceSessionMode.LIVE_TRANSLATOR) {
+                        val latestUserText = _transcripts.value
+                            .lastOrNull { it.id == activeInputEntryId || it.speaker == VoiceTranscriptSpeaker.USER }
+                            ?.text ?: event.text
                         val myLang = SupportedLanguage.fromCode(config.settings.translatorMyLanguage)
                         val otherLang = SupportedLanguage.fromCode(config.settings.translatorOtherLanguage)
                         val inferred = LivePromptBuilder.inferDetectionFromTranscript(
-                            transcript = event.text,
+                            transcript = latestUserText,
                             myLanguage = myLang,
                             otherLanguage = otherLang,
                             apiLanguageCode = event.languageCode
@@ -491,11 +486,11 @@ class GeminiLiveVoiceProvider(
                 }
 
                 is LiveServerEvent.OutputTranscript -> {
-                    lastOutputSnippet = event.text.trim()
+                    lastOutputSnippet = GeminiLiveProtocol.mergeTranscriptChunk(lastOutputSnippet, event.text)
                     lastOutputTimestampMs = System.currentTimeMillis()
                     upsertTranscript(
                         isUserInput = false,
-                        text = event.text,
+                        rawText = event.text,
                         isFinished = event.isFinished,
                         mode = config.mode,
                         languageHint = null
@@ -503,6 +498,7 @@ class GeminiLiveVoiceProvider(
                 }
 
                 is LiveServerEvent.TurnComplete -> {
+                    finalizeActiveEntries()
                     activeInputEntryId = null
                     activeOutputEntryId = null
                     if (!isModelAudioPlaying && !isPaused && !endedExplicitly) {
@@ -511,6 +507,7 @@ class GeminiLiveVoiceProvider(
                 }
 
                 is LiveServerEvent.Interrupted -> {
+                    finalizeActiveEntries()
                     activeOutputEntryId = null
                     audioEngine.flushPlayback()
                     if (!isPaused && !endedExplicitly) {
@@ -646,31 +643,65 @@ class GeminiLiveVoiceProvider(
     }
 
     private fun isLikelySelfEcho(inputText: String, mode: VoiceSessionMode): Boolean {
-        if (mode != VoiceSessionMode.LIVE_TRANSLATOR) return false
-        val ageMs = System.currentTimeMillis() - lastOutputTimestampMs
-        if (ageMs > 1800L || lastOutputSnippet.length < 6) return false
-        val normalizedIn = inputText.lowercase().replace(Regex("[^a-z0-9\\s]"), "").trim()
-        val normalizedOut = lastOutputSnippet.lowercase().replace(Regex("[^a-z0-9\\s]"), "").trim()
-        return normalizedIn.length >= 6 &&
+        val cleanIn = inputText.trim()
+        if (cleanIn.isEmpty()) return true
+        val inTailWindow = audioEngine.isPlaybackOrTailActive() ||
+            (System.currentTimeMillis() - lastOutputTimestampMs <= 2000L)
+        if (!inTailWindow) return false
+        if (lastOutputSnippet.length < 4) return false
+
+        val normalizedIn = cleanIn.lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]"), "").trim()
+        val normalizedOut = lastOutputSnippet.lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]"), "").trim()
+        if (normalizedIn.length < 2) return true
+        if (mode == VoiceSessionMode.LIVE_TRANSLATOR && normalizedIn.length >= 4 &&
             (normalizedOut.contains(normalizedIn) || normalizedIn.contains(normalizedOut))
+        ) {
+            return true
+        }
+        return normalizedIn.length >= 5 && normalizedOut.contains(normalizedIn)
+    }
+
+    private fun finalizeActiveEntries() {
+        val current = _transcripts.value
+        if (current.none { !it.isFinal }) return
+        _transcripts.value = current.map { entry ->
+            if (entry.isFinal) entry else entry.copy(isFinal = true)
+        }
     }
 
     private fun upsertTranscript(
         isUserInput: Boolean,
-        text: String,
+        rawText: String,
         isFinished: Boolean,
         mode: VoiceSessionMode,
         languageHint: String?
     ) {
-        val clean = text.trim()
+        val clean = rawText.trim()
         if (clean.isEmpty()) return
+
+        // Close opposing speaker turn cleanly when conversation alternates
+        if (isUserInput && activeOutputEntryId != null) {
+            activeOutputEntryId = null
+            lastOutputSnippet = ""
+        } else if (!isUserInput && activeInputEntryId != null) {
+            activeInputEntryId = null
+        }
 
         val speaker = when {
             isUserInput -> VoiceTranscriptSpeaker.USER
             mode == VoiceSessionMode.LIVE_TRANSLATOR -> VoiceTranscriptSpeaker.TRANSLATED
             else -> VoiceTranscriptSpeaker.NOVA
         }
-        val currentList = _transcripts.value.toMutableList()
+        val currentList = _transcripts.value.map { entry ->
+            if ((isUserInput && entry.speaker != VoiceTranscriptSpeaker.USER && !entry.isFinal) ||
+                (!isUserInput && entry.speaker == VoiceTranscriptSpeaker.USER && !entry.isFinal)
+            ) {
+                entry.copy(isFinal = true)
+            } else {
+                entry
+            }
+        }.toMutableList()
+
         val existingId = if (isUserInput) activeInputEntryId else activeOutputEntryId
         val idx = existingId?.let { id -> currentList.indexOfFirst { it.id == id } } ?: -1
 
@@ -678,11 +709,7 @@ class GeminiLiveVoiceProvider(
 
         if (idx >= 0) {
             val prev = currentList[idx]
-            val merged = if (clean.startsWith(prev.text, ignoreCase = true) || clean.length > prev.text.length + 2) {
-                clean
-            } else {
-                "${prev.text} $clean".trim()
-            }
+            val merged = GeminiLiveProtocol.mergeTranscriptChunk(prev.text, rawText)
             currentList[idx] = prev.copy(
                 text = merged,
                 detectedLanguage = languageHint ?: det?.detectedSourceLanguage ?: prev.detectedLanguage,

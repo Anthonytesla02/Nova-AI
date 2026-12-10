@@ -633,12 +633,22 @@ class NovaCoordinator(
         if (modeSnapshot == VoiceSessionMode.COMPANION && snapshotTranscripts.isNotEmpty()) {
             scope.launch {
                 val convId = ensureActiveConversation()
-                val recap = snapshotTranscripts
-                    .filter { it.speaker != VoiceTranscriptSpeaker.SYSTEM && it.text.isNotBlank() }
+                val mergedTurns = mutableListOf<Pair<VoiceTranscriptSpeaker, String>>()
+                for (entry in snapshotTranscripts) {
+                    if (entry.speaker == VoiceTranscriptSpeaker.SYSTEM || entry.text.isBlank()) continue
+                    val clean = entry.text.trim()
+                    if (mergedTurns.isNotEmpty() && mergedTurns.last().first == entry.speaker) {
+                        val last = mergedTurns.removeAt(mergedTurns.lastIndex)
+                        mergedTurns += last.first to "${last.second} $clean".trim()
+                    } else {
+                        mergedTurns += entry.speaker to clean
+                    }
+                }
+                val recap = mergedTurns
                     .takeLast(6)
-                    .joinToString("\n") { entry ->
-                        val prefix = if (entry.speaker == VoiceTranscriptSpeaker.USER) "You" else "Nova"
-                        "$prefix: ${entry.text}"
+                    .joinToString("\n") { (speaker, text) ->
+                        val prefix = if (speaker == VoiceTranscriptSpeaker.USER) "You" else "Nova"
+                        "$prefix: $text"
                     }
                 if (recap.isNotBlank()) {
                     recordAssistantReply(
@@ -734,9 +744,9 @@ class NovaCoordinator(
             }
         }
 
-        // Fall back to regular screen/task planner path safely
-        submitUserMessage(command)
-        return "Sent \"$command\" to Nova's task planner."
+        // Do NOT run Groq or Android TextToSpeech in parallel with Gemini Live audio.
+        // Return direct spoken guidance back into the Live session instead.
+        return "No Android device automation matches \"$command\". Answer the user naturally by voice without opening another planner."
     }
 
     fun clearTaskHistory() {
@@ -2030,7 +2040,7 @@ class NovaCoordinator(
     }
 
     private fun speakIfEnabled(text: String, settings: NovaSettings) {
-        if (settings.autoSpeakResponses) {
+        if (settings.autoSpeakResponses && liveVoiceState.value == LiveVoiceState.DISCONNECTED) {
             textToSpeech.speak(
                 text = text,
                 speechRate = settings.ttsSpeechRate,

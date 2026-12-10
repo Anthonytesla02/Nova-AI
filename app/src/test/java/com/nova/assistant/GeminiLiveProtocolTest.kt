@@ -26,6 +26,9 @@ class GeminiLiveProtocolTest {
         assertTrue(frame.contains("\"inputAudioTranscription\":{}"))
         assertTrue(frame.contains("\"outputAudioTranscription\":{}"))
         assertTrue(frame.contains("\"handle\":\"resume_abc_123\""))
+        assertTrue(frame.contains("\"startOfSpeechSensitivity\":\"START_SENSITIVITY_LOW\""))
+        assertTrue(frame.contains("\"endOfSpeechSensitivity\":\"END_SENSITIVITY_LOW\""))
+        assertTrue(frame.contains("\"silenceDurationMs\":700"))
         assertTrue(frame.contains("\"activityHandling\":\"START_OF_ACTIVITY_INTERRUPTS\""))
         assertTrue(frame.contains("trigger_nova_device_command"))
     }
@@ -113,6 +116,68 @@ class GeminiLiveProtocolTest {
                 failedModel = "gemini-4-live",
                 discoveredLiveModels = listOf("gemini-4-live")
             )
+        )
+    }
+
+    @Test
+    fun defaultsOmittedTranscriptFinishedFlagToFalseAndHonorsExplicitTrue() {
+        val partialEvents = GeminiLiveProtocol.parseServerMessage(
+            """
+            {
+              "serverContent": {
+                "inputTranscription": { "text": "Hey Nova" },
+                "outputTranscription": { "text": "Doing great," }
+              }
+            }
+            """.trimIndent()
+        )
+        val inPartial = partialEvents.filterIsInstance<LiveServerEvent.InputTranscript>().first()
+        val outPartial = partialEvents.filterIsInstance<LiveServerEvent.OutputTranscript>().first()
+        assertFalse(inPartial.isFinished)
+        assertFalse(outPartial.isFinished)
+
+        val finalEvents = GeminiLiveProtocol.parseServerMessage(
+            """
+            {
+              "serverContent": {
+                "inputTranscription": { "text": "open Chrome", "finished": true },
+                "outputTranscription": { "text": "Opening Chrome now.", "finished": true }
+              }
+            }
+            """.trimIndent()
+        )
+        val inFinal = finalEvents.filterIsInstance<LiveServerEvent.InputTranscript>().first()
+        val outFinal = finalEvents.filterIsInstance<LiveServerEvent.OutputTranscript>().first()
+        assertTrue(inFinal.isFinished)
+        assertTrue(outFinal.isFinished)
+    }
+
+    @Test
+    fun mergesStreamingTranscriptChunksSmoothlyAcrossFormats() {
+        var combined = GeminiLiveProtocol.mergeTranscriptChunk("", "Sounds good")
+        combined = GeminiLiveProtocol.mergeTranscriptChunk(combined, ", let's")
+        combined = GeminiLiveProtocol.mergeTranscriptChunk(combined, "switch to English.")
+        assertEquals("Sounds good, let's switch to English.", combined)
+
+        // Leading-space chunk delta formatting
+        assertEquals(
+            "What's on your mind today?",
+            GeminiLiveProtocol.mergeTranscriptChunk("What's on", " your mind today?")
+        )
+
+        // Cumulative replacement chunk formatting
+        assertEquals(
+            "Sounds good, let's switch to English today.",
+            GeminiLiveProtocol.mergeTranscriptChunk(
+                "Sounds good, let's switch",
+                "Sounds good, let's switch to English today."
+            )
+        )
+
+        // Duplicate trailing fragment suppression
+        assertEquals(
+            "Hello there",
+            GeminiLiveProtocol.mergeTranscriptChunk("Hello there", "there")
         )
     }
 }

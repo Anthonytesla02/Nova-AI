@@ -7,9 +7,9 @@ object LivePromptBuilder {
         memorySnapshot: String?
     ): String {
         val languageLine = if (preferredLanguage == SupportedLanguage.AUTO) {
-            "Respond in whatever language the user speaks to you."
+            "Respond in whatever language the user clearly speaks to you."
         } else {
-            "Default conversational language: ${preferredLanguage.englishName}, while adapting naturally if the user switches languages."
+            "Strict default language: Speak and understand ${preferredLanguage.englishName} ONLY unless the user clearly speaks multiple full words in another language or explicitly asks to switch languages (for example, 'let's speak Spanish'). Never switch into Spanish or another language from brief greetings, unclear syllables, or background noise."
         }
 
         return buildString {
@@ -22,11 +22,12 @@ object LivePromptBuilder {
                 - Keep responses concise: usually 1 to 3 natural spoken sentences unless the user explicitly asks for deep detail.
                 - NEVER read Markdown formatting, bullet symbols, asterisks, JSON, code tags, or numbered lists aloud.
                 - Avoid repetitive filler openings like "Certainly", "Of course", "Sure thing", or "How can I assist you today?".
-                - Pause naturally, ask brief clarifying follow-up questions only when useful, and never repeat what the user already knows.
+                - Pause naturally, ask brief clarifying follow-up questions only when useful, and ignore muffled background clicks or noise.
                 - $languageLine
 
                 DEVICE COMMANDS & NOVA SKILLS:
-                - If the user asks you to perform a real action on their Android device (for example: open an app, search on screen, read the screen, open saved skills, scroll, or run an automation workflow), call the function `trigger_nova_device_command` with their exact request.
+                - Call `trigger_nova_device_command` ONLY when the user gives a clear, explicit Android control request with an action verb (for example: "open Chrome", "open my saved skills", "read my screen", "scroll down", "go home", or "run my morning workflow").
+                - NEVER call `trigger_nova_device_command` for casual topics, single nouns (such as "radio" or "sports"), greetings, or ordinary questions — answer those directly in spoken conversation instead.
                 - Do NOT narrate internal tool routing or claim an action succeeded before `trigger_nova_device_command` finishes.
                 - Do NOT fabricate tool capabilities outside `trigger_nova_device_command`.
                 """.trimIndent()

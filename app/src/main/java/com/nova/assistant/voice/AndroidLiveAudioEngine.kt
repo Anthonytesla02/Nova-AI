@@ -21,6 +21,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.sqrt
@@ -60,6 +61,12 @@ class AndroidLiveAudioEngine(private val context: Context) {
 
     @Volatile
     private var currentPlaybackSpeed: Float = 1.0f
+
+    @Volatile
+    private var isWritingPlayback: Boolean = false
+
+    @Volatile
+    private var playbackTailUntilMs: Long = 0L
 
     var onAudioChunkCaptured: ((ByteArray, Float) -> Unit)? = null
     var onMicLevelUpdated: ((Float) -> Unit)? = null
@@ -181,10 +188,14 @@ class AndroidLiveAudioEngine(private val context: Context) {
             var activeSpeaking = false
             for (pcmChunk in playbackQueue) {
                 if (!isActive) break
+                isWritingPlayback = true
                 if (!activeSpeaking) {
                     activeSpeaking = true
                     onPlaybackStateChanged?.invoke(true)
                 }
+                val chunkDurationMs = (pcmChunk.size.toLong() * 1000L) /
+                    (GeminiLiveProtocol.OUTPUT_SAMPLE_RATE * 2L)
+                playbackTailUntilMs = System.currentTimeMillis() + chunkDurationMs + 380L
                 val activeTrack = audioTrack ?: continue
                 var offset = 0
                 while (offset < pcmChunk.size && isActive) {
@@ -194,12 +205,25 @@ class AndroidLiveAudioEngine(private val context: Context) {
                     if (written <= 0) break
                     offset += written
                 }
+                playbackTailUntilMs = System.currentTimeMillis() + 340L
                 if (playbackQueue.isEmpty && activeSpeaking) {
-                    activeSpeaking = false
-                    onPlaybackStateChanged?.invoke(false)
+                    delay(180L)
+                    if (playbackQueue.isEmpty && isActive) {
+                        isWritingPlayback = false
+                        activeSpeaking = false
+                        onPlaybackStateChanged?.invoke(false)
+                    }
                 }
             }
+            isWritingPlayback = false
+            if (activeSpeaking) {
+                onPlaybackStateChanged?.invoke(false)
+            }
         }
+    }
+
+    fun isPlaybackOrTailActive(): Boolean {
+        return isWritingPlayback || System.currentTimeMillis() < playbackTailUntilMs
     }
 
     fun setMicPaused(paused: Boolean) {
@@ -216,6 +240,7 @@ class AndroidLiveAudioEngine(private val context: Context) {
 
     fun enqueuePlaybackPcm(pcmBytes: ByteArray) {
         if (pcmBytes.isEmpty()) return
+        playbackTailUntilMs = System.currentTimeMillis() + 500L
         playbackQueue.trySend(pcmBytes)
     }
 
@@ -223,6 +248,8 @@ class AndroidLiveAudioEngine(private val context: Context) {
         while (playbackQueue.tryReceive().isSuccess) {
             // Drain pending buffered speech immediately for barge-in
         }
+        isWritingPlayback = false
+        playbackTailUntilMs = 0L
         synchronized(lock) {
             runCatching {
                 audioTrack?.let { track ->
@@ -351,7 +378,7 @@ class AndroidLiveAudioEngine(private val context: Context) {
         return null
     }
 
-    private fun hasExternalHeadsetConnected(): Boolean {
+    fun hasExternalHeadsetConnected(): Boolean {
         val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
         return outputs.any { device ->
             device.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||

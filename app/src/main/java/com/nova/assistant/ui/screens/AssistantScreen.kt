@@ -65,6 +65,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nova.assistant.NovaCoordinator
 import com.nova.assistant.data.local.MessageEntity
@@ -159,15 +160,16 @@ fun AssistantScreen(
                         }
                         .clickable { coordinator.triggerAvatarTapReaction() }
                 )
-                Spacer(modifier = Modifier.width(12.dp))
+                Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = "Nova",
                             style = MaterialTheme.typography.headlineSmall,
-                            color = NovaTextPrimary
+                            color = NovaTextPrimary,
+                            maxLines = 1
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = if (isOnline) NovaEmerald.copy(alpha = 0.16f) else NovaAmber.copy(alpha = 0.16f)
@@ -177,7 +179,9 @@ fun AssistantScreen(
                                 style = MaterialTheme.typography.labelMedium,
                                 color = if (isOnline) NovaEmerald else NovaAmber,
                                 fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }
                     }
@@ -196,12 +200,17 @@ fun AssistantScreen(
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.labelMedium,
-                        color = NovaTextSecondary
+                        color = NovaTextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
                 if (isSpeaking) {
-                    IconButton(onClick = { coordinator.interruptSpeech() }) {
+                    IconButton(
+                        onClick = { coordinator.interruptSpeech() },
+                        modifier = Modifier.size(38.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.VolumeOff,
                             contentDescription = "Interrupt Nova speaking",
@@ -211,7 +220,8 @@ fun AssistantScreen(
                 }
 
                 IconButton(
-                    onClick = { coordinator.openVoiceMode(VoiceSessionMode.LIVE_TRANSLATOR) }
+                    onClick = { coordinator.openVoiceMode(VoiceSessionMode.LIVE_TRANSLATOR) },
+                    modifier = Modifier.size(38.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Translate,
@@ -229,7 +239,8 @@ fun AssistantScreen(
                         } else {
                             NovaOverlayService.start(context)
                         }
-                    }
+                    },
+                    modifier = Modifier.size(38.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Layers,
@@ -238,7 +249,10 @@ fun AssistantScreen(
                     )
                 }
 
-                IconButton(onClick = { coordinator.startNewConversation() }) {
+                IconButton(
+                    onClick = { coordinator.startNewConversation() },
+                    modifier = Modifier.size(38.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Default.AddComment,
                         contentDescription = "New conversation",

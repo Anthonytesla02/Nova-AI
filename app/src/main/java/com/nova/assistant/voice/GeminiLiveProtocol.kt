@@ -136,10 +136,10 @@ object GeminiLiveProtocol {
                 putJsonObject("realtimeInputConfig") {
                     putJsonObject("automaticActivityDetection") {
                         put("disabled", false)
-                        put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                        put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
                         put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
-                        put("prefixPaddingMs", 120)
-                        put("silenceDurationMs", 550)
+                        put("prefixPaddingMs", 200)
+                        put("silenceDurationMs", 700)
                     }
                     put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
                 }
@@ -275,7 +275,7 @@ object GeminiLiveProtocol {
                 val inObj = runCatching { inTrEl.jsonObject }.getOrNull()
                 val text = inObj?.get("text")?.jsonPrimitive?.contentOrNull
                 val lang = inObj?.get("languageCode")?.jsonPrimitive?.contentOrNull
-                val finished = inObj?.get("finished")?.jsonPrimitive?.booleanOrNull ?: true
+                val finished = inObj?.get("finished")?.jsonPrimitive?.booleanOrNull ?: false
                 if (!text.isNullOrBlank()) {
                     events += LiveServerEvent.InputTranscript(text = text, languageCode = lang, isFinished = finished)
                 }
@@ -284,7 +284,7 @@ object GeminiLiveProtocol {
             sc["outputTranscription"]?.let { outTrEl ->
                 val outObj = runCatching { outTrEl.jsonObject }.getOrNull()
                 val text = outObj?.get("text")?.jsonPrimitive?.contentOrNull
-                val finished = outObj?.get("finished")?.jsonPrimitive?.booleanOrNull ?: true
+                val finished = outObj?.get("finished")?.jsonPrimitive?.booleanOrNull ?: false
                 if (!text.isNullOrBlank()) {
                     events += LiveServerEvent.OutputTranscript(text = text, isFinished = finished)
                 }
@@ -335,6 +335,29 @@ object GeminiLiveProtocol {
         return supported.sortedBy { id ->
             val pIdx = priority.indexOfFirst { it.equals(id, ignoreCase = true) }
             if (pIdx >= 0) pIdx else 100
+        }
+    }
+
+    fun mergeTranscriptChunk(existing: String, incomingRaw: String): String {
+        val prev = existing.trim()
+        val incTrim = incomingRaw.trim()
+        if (prev.isEmpty()) return incTrim
+        if (incTrim.isEmpty()) return prev
+
+        if (incTrim.startsWith(prev, ignoreCase = true)) {
+            return incTrim
+        }
+        if (prev.endsWith(incTrim, ignoreCase = true)) {
+            return prev
+        }
+
+        val hasLeadingSpace = incomingRaw.first().isWhitespace()
+        val startsWithJoinPunctuation = incTrim.first() in setOf('.', ',', '!', '?', ':', ';', '\'', '’', ')', '-')
+        val endsWithOpenChar = prev.last() in setOf('-', '\'', '’', '(')
+        return when {
+            hasLeadingSpace -> "$prev$incomingRaw".trim()
+            startsWithJoinPunctuation || endsWithOpenChar -> "$prev$incTrim"
+            else -> "$prev $incTrim"
         }
     }
 }
