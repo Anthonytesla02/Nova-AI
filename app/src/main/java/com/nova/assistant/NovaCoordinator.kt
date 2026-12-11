@@ -892,7 +892,7 @@ class NovaCoordinator(
         }
         LiveVoiceForegroundService.startOrUpdate(
             context = context,
-            screenVisionReady = PermissionHelper.isAccessibilityEnabled(context)
+            screenVisionReady = PermissionHelper.isAccessibilityServiceEnabled(context)
         )
     }
 
