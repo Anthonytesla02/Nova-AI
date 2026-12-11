@@ -19,6 +19,9 @@ class NovaTextToSpeech(context: Context) {
     private var isInitialized = false
     private val pendingUtterances = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
+    @Volatile
+    private var activeUtteranceId: String? = null
+
     private val _isReady = MutableStateFlow(false)
     val isReady: StateFlow<Boolean> = _isReady.asStateFlow()
 
@@ -94,6 +97,7 @@ class NovaTextToSpeech(context: Context) {
 
         val utteranceId = UUID.randomUUID().toString()
         val params = Bundle()
+        activeUtteranceId = utteranceId
         _isSpeaking.value = true
         engine.speak(clean, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
     }
@@ -116,16 +120,19 @@ class NovaTextToSpeech(context: Context) {
             engine.setSpeechRate(speechRate.coerceIn(0.6f, 1.8f))
             engine.setPitch(pitch.coerceIn(0.7f, 1.5f))
             val params = Bundle()
+            activeUtteranceId = utteranceId
             _isSpeaking.value = true
             val result = engine.speak(clean, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
             if (result != TextToSpeech.SUCCESS) {
-                _isSpeaking.value = false
-                pendingUtterances.remove(utteranceId)
                 return false
             }
             withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
         } finally {
             pendingUtterances.remove(utteranceId)
+            if (activeUtteranceId == utteranceId) {
+                activeUtteranceId = null
+                _isSpeaking.value = false
+            }
         }
     }
 

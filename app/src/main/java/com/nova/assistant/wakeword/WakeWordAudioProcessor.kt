@@ -31,6 +31,9 @@ class WakeWordAudioProcessor(
     private var activeHangoverFrames: Int = 0
     private var trailingSilentFramesFed: Int = 0
 
+    @Volatile
+    private var pendingSleepStreamReset: Boolean = false
+
     fun updateSettings(sensitivity: WakeWordSensitivity, cooldownMs: Long) {
         currentSensitivity = sensitivity
         currentCooldownMs = cooldownMs.coerceAtLeast(800L)
@@ -60,6 +63,13 @@ class WakeWordAudioProcessor(
     fun resetAudioGate() {
         activeHangoverFrames = 0
         trailingSilentFramesFed = 0
+        pendingSleepStreamReset = false
+    }
+
+    fun consumeSleepStreamReset(): Boolean {
+        val needed = pendingSleepStreamReset
+        pendingSleepStreamReset = false
+        return needed
     }
 
     /**
@@ -89,6 +99,9 @@ class WakeWordAudioProcessor(
      */
     fun shouldProcessFrame(rms: Float, nowMs: Long = System.currentTimeMillis()): Boolean {
         if (isSelfPlaybackSuppressed(nowMs)) {
+            if (activeHangoverFrames > 0) {
+                pendingSleepStreamReset = true
+            }
             activeHangoverFrames = 0
             trailingSilentFramesFed = 0
             return false
@@ -96,11 +109,15 @@ class WakeWordAudioProcessor(
         if (rms >= currentSensitivity.minRmsGate) {
             activeHangoverFrames = HANGOVER_FRAMES
             trailingSilentFramesFed = 0
+            pendingSleepStreamReset = false
             return true
         }
         if (activeHangoverFrames > 0) {
             activeHangoverFrames--
             trailingSilentFramesFed++
+            if (activeHangoverFrames == 0) {
+                pendingSleepStreamReset = true
+            }
             return true
         }
         return false
@@ -127,6 +144,6 @@ class WakeWordAudioProcessor(
     companion object {
         const val SAMPLE_RATE_HZ = 16_000
         const val FRAME_SAMPLES = 1_600 // 100 ms @ 16 kHz (10 wakeups/sec)
-        const val HANGOVER_FRAMES = 8 // 800 ms acoustic tail for crisp phrase ending
+        const val HANGOVER_FRAMES = 10 // 1000 ms acoustic tail for natural "Hey ... Nova" cadence
     }
 }

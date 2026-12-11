@@ -627,17 +627,7 @@ class NovaCoordinator(
         wakeWordManager.setAppForeground(true)
         refreshPermissions()
         scope.launch {
-            if (wakeWordManager.handleStartupRecoveryIfNeeded()) {
-                return@launch
-            }
-            val s = settingsRepository.settingsFlow.first()
-            if (s.wakeWordEnabled &&
-                _permissions.value.microphoneGranted &&
-                wakeWordManager.status.value.state == WakeWordState.DISABLED &&
-                liveVoiceState.value == LiveVoiceState.DISCONNECTED
-            ) {
-                wakeWordManager.startWakeWordStandby()
-            }
+            wakeWordManager.ensureStandbyHealthyOnForeground()
         }
     }
 

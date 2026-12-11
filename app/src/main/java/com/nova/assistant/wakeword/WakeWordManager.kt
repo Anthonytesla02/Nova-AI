@@ -145,6 +145,19 @@ class WakeWordManager(
 
     fun currentSettings(): WakeWordSettings = latestSettings
 
+    suspend fun awaitLatestSettings(): WakeWordSettings {
+        val ww = settingsRepository.settingsFlow.first().toWakeWordSettings()
+        latestSettings = ww
+        return ww
+    }
+
+    fun shouldStandbyBeActive(): Boolean {
+        return latestSettings.enabled &&
+            !handsFreeWakeSessionActive &&
+            !manualExternalVoiceActive &&
+            liveVoiceProvider.liveVoiceState.value == LiveVoiceState.DISCONNECTED
+    }
+
     fun isHandsFreeWakeSessionActive(): Boolean = handsFreeWakeSessionActive
 
     fun setAppForeground(foreground: Boolean) {
@@ -159,7 +172,7 @@ class WakeWordManager(
         updateStatus {
             copy(
                 state = WakeWordState.ERROR,
-                errorMessage = "Wake-word standby was paused after an unexpected audio interruption so Nova could open safely. Tap Retry to re-enable.",
+                errorMessage = "Wake-word standby was paused after repeated audio interruptions so Nova could open safely. Tap Retry to re-enable.",
                 statusMessage = "Standby paused after interruption",
                 timeoutPhase = WakeWordTimeoutPhase.NONE,
                 serviceRunning = false,
@@ -167,6 +180,49 @@ class WakeWordManager(
             )
         }
         return true
+    }
+
+    suspend fun ensureStandbyHealthyOnForeground() {
+        if (handleStartupRecoveryIfNeeded()) {
+            return
+        }
+        val ww = awaitLatestSettings()
+        if (!ww.enabled || !PermissionHelper.isMicrophoneGranted(context)) {
+            return
+        }
+        if (liveVoiceProvider.liveVoiceState.value != LiveVoiceState.DISCONNECTED) {
+            return
+        }
+
+        handsFreeWakeSessionActive = false
+        manualExternalVoiceActive = false
+        isConnectingLiveFromWake = false
+        isEndingConversation.set(false)
+
+        val service = WakeWordService.getActiveService()
+        val curState = _status.value.state
+        val isHealthy = service != null &&
+            service.isActivelyCapturing() &&
+            !service.isAudioStreamStaleOrSilenced() &&
+            curState == WakeWordState.LISTENING
+
+        if (isHealthy) {
+            return
+        }
+
+        if (service != null) {
+            updateStatus {
+                copy(
+                    state = WakeWordState.STARTING,
+                    errorMessage = null,
+                    statusMessage = "Refreshing \"${ww.wakePhrase}\" listener...",
+                    timeoutPhase = WakeWordTimeoutPhase.NONE
+                )
+            }
+            service.refreshCaptureInForeground()
+        } else {
+            startWakeWordStandby()
+        }
     }
 
     fun startWakeWordStandby(): Boolean {
@@ -352,6 +408,20 @@ class WakeWordManager(
         }
     }
 
+    fun onStreamTemporarilyInterrupted(message: String, isSilencedByOtherApp: Boolean) {
+        timeoutMonitorJob?.cancel()
+        timeoutController.stopMonitoring()
+        updateStatus {
+            copy(
+                state = WakeWordState.STARTING,
+                errorMessage = null,
+                statusMessage = message,
+                timeoutPhase = WakeWordTimeoutPhase.NONE,
+                micHardwareReleased = !isSilencedByOtherApp || micHardwareReleased
+            )
+        }
+    }
+
     fun onServiceError(message: String) {
         timeoutMonitorJob?.cancel()
         timeoutController.stopMonitoring()
@@ -373,7 +443,10 @@ class WakeWordManager(
         scope.launch {
             handoffMutex.withLock {
                 val cur = _status.value.state
-                if (cur != WakeWordState.LISTENING && cur != WakeWordState.STARTING) {
+                if (cur != WakeWordState.LISTENING &&
+                    cur != WakeWordState.STARTING &&
+                    cur != WakeWordState.RETURNING_TO_STANDBY
+                ) {
                     return@withLock
                 }
 

@@ -92,12 +92,18 @@ class WakeWordSystemTest {
         assertTrue(processor.shouldProcessFrame(speechRms, nowMs = 1_100L))
 
         // Acoustic hangover drains across HANGOVER_FRAMES before gating out quiet room noise
+        assertFalse(processor.consumeSleepStreamReset())
         for (i in 1..WakeWordAudioProcessor.HANGOVER_FRAMES) {
             assertTrue(
                 "Expected hangover frame $i to pass",
                 processor.shouldProcessFrame(0f, nowMs = 1_100L + i * 100L)
             )
         }
+        assertTrue(
+            "Expected sleep stream reset signal once hangover completes",
+            processor.consumeSleepStreamReset()
+        )
+        assertFalse(processor.consumeSleepStreamReset())
         assertFalse(
             "Expected silence after hangover drain to be skipped for battery savings",
             processor.shouldProcessFrame(0f, nowMs = 2_500L)
@@ -208,11 +214,14 @@ class WakeWordSystemTest {
     }
 
     @Test
-    fun bootRecoveryPolicyFlagsInterruptedStartupOnlyWhenLeftStarting() {
+    fun bootRecoveryPolicyFlagsInterruptedStartupOnlyAfterRepeatedFailures() {
+        assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(WakeWordBootRecoveryPolicy.STATE_STARTING, consecutiveFailures = 0))
+        assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(WakeWordBootRecoveryPolicy.STATE_STARTING, consecutiveFailures = 1))
+        assertTrue(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(WakeWordBootRecoveryPolicy.STATE_STARTING, consecutiveFailures = 2))
         assertTrue(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(WakeWordBootRecoveryPolicy.STATE_STARTING))
-        assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(WakeWordBootRecoveryPolicy.STATE_HEALTHY))
-        assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(WakeWordBootRecoveryPolicy.STATE_IDLE))
-        assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(null))
-        assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash("UNKNOWN"))
+        assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(WakeWordBootRecoveryPolicy.STATE_HEALTHY, consecutiveFailures = 3))
+        assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(WakeWordBootRecoveryPolicy.STATE_IDLE, consecutiveFailures = 3))
+        assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(null, consecutiveFailures = 3))
+        assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash("UNKNOWN", consecutiveFailures = 3))
     }
 }

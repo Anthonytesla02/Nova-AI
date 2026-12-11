@@ -23,21 +23,21 @@ enum class WakeWordSensitivity(
         description = "Fewer false triggers in noisy rooms; requires a clear \"Hey Nova\".",
         keywordsScore = 1.25f,
         keywordsThreshold = 0.34f,
-        minRmsGate = 0.012f
+        minRmsGate = 0.0060f
     ),
     BALANCED(
         label = "Balanced",
         description = "Recommended accuracy and battery balance for everyday standby.",
         keywordsScore = 1.55f,
         keywordsThreshold = 0.24f,
-        minRmsGate = 0.008f
+        minRmsGate = 0.0035f
     ),
     HIGH(
         label = "Responsive",
         description = "Picks up softer \"Hey Nova\" from farther away.",
         keywordsScore = 1.85f,
         keywordsThreshold = 0.16f,
-        minRmsGate = 0.005f
+        minRmsGate = 0.0018f
     );
 
     companion object {

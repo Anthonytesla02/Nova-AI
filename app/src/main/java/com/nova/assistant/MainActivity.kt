@@ -165,11 +165,8 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> coordinator.onHostAppForegrounded()
-                Lifecycle.Event.ON_RESUME -> {
-                    coordinator.wakeWordManager.setAppForeground(true)
-                    coordinator.refreshPermissions()
-                }
+                Lifecycle.Event.ON_START,
+                Lifecycle.Event.ON_RESUME -> coordinator.onHostAppForegrounded()
                 Lifecycle.Event.ON_STOP -> coordinator.onHostAppBackgrounded()
                 else -> Unit
             }
