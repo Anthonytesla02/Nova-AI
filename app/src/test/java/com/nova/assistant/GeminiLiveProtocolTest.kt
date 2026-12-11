@@ -31,6 +31,7 @@ class GeminiLiveProtocolTest {
         assertTrue(frame.contains("\"silenceDurationMs\":700"))
         assertTrue(frame.contains("\"activityHandling\":\"START_OF_ACTIVITY_INTERRUPTS\""))
         assertTrue(frame.contains("trigger_nova_device_command"))
+        assertTrue(frame.contains("inspect_user_screen"))
     }
 
     @Test
@@ -44,6 +45,17 @@ class GeminiLiveProtocolTest {
 
         assertFalse(frame.contains("systemInstruction"))
         assertFalse(frame.contains("trigger_nova_device_command"))
+        assertFalse(frame.contains("inspect_user_screen"))
+    }
+
+    @Test
+    fun buildsRealtimeVideoFrameWithValidMimeTypeAndData() {
+        val videoFrame = GeminiLiveProtocol.buildRealtimeVideoFrame(base64Jpeg = "/9j/4AAQ")
+        assertTrue(videoFrame.contains("\"realtimeInput\""))
+        assertTrue(videoFrame.contains("\"video\""))
+        assertTrue(videoFrame.contains("\"mimeType\":\"image/jpeg\""))
+        assertTrue(videoFrame.contains("\"data\":\"/9j/4AAQ\""))
+        assertFalse(videoFrame.contains("mediaChunks"))
     }
 
     @Test
@@ -90,15 +102,19 @@ class GeminiLiveProtocolTest {
             {
               "toolCall": {
                 "functionCalls": [
-                  { "id": "call-7", "name": "trigger_nova_device_command", "args": { "command": "open my saved skills" } }
+                  { "id": "call-7", "name": "trigger_nova_device_command", "args": { "command": "open my saved skills" } },
+                  { "id": "call-8", "name": "inspect_user_screen", "args": { "question": "what am I looking at?" } }
                 ]
               }
             }
             """.trimIndent()
         )
         val callReq = toolEvents.filterIsInstance<LiveServerEvent.ToolCallRequest>().first()
-        assertEquals("call-7", callReq.calls.first().id)
-        assertEquals("open my saved skills", callReq.calls.first().commandArgument)
+        assertEquals("call-7", callReq.calls[0].id)
+        assertEquals("open my saved skills", callReq.calls[0].commandArgument)
+        assertEquals("call-8", callReq.calls[1].id)
+        assertEquals("inspect_user_screen", callReq.calls[1].name)
+        assertEquals("what am I looking at?", callReq.calls[1].commandArgument)
     }
 
     @Test

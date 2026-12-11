@@ -42,6 +42,8 @@ object GeminiLiveProtocol {
     const val DEFAULT_LIVE_MODEL = "gemini-3.8-live"
     const val FALLBACK_LIVE_MODEL = "gemini-4-live"
     const val DEDICATED_TRANSLATE_MODEL = "gemini-4-live-translate"
+    const val TOOL_DEVICE_COMMAND = "trigger_nova_device_command"
+    const val TOOL_INSPECT_USER_SCREEN = "inspect_user_screen"
 
     const val STANDARD_WS_URL =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -152,7 +154,7 @@ object GeminiLiveProtocol {
                                     put("name", "trigger_nova_device_command")
                                     put(
                                         "description",
-                                        "Routes a user request to Nova's Android device controller (e.g., opening an app, reading the screen, opening saved skills, scrolling, or running a saved workflow) subject to Android permissions and confirmation prompts."
+                                        "Routes a user request to Nova's Android device controller (e.g., opening an app, opening saved skills, scrolling, navigating back/home, or running a saved workflow) subject to Android permissions and confirmation prompts."
                                     )
                                     put("behavior", "NON_BLOCKING")
                                     putJsonObject("parameters") {
@@ -165,6 +167,23 @@ object GeminiLiveProtocol {
                                         }
                                         putJsonArray("required") {
                                             add(JsonPrimitive("command"))
+                                        }
+                                    }
+                                })
+                                add(buildJsonObject {
+                                    put("name", TOOL_INSPECT_USER_SCREEN)
+                                    put(
+                                        "description",
+                                        "Captures the user's active Android screen visually and inspects on-screen controls on demand so Nova can see photos, apps, articles, errors, or UI and answer questions about what is currently displayed."
+                                    )
+                                    put("behavior", "NON_BLOCKING")
+                                    putJsonObject("parameters") {
+                                        put("type", "OBJECT")
+                                        putJsonObject("properties") {
+                                            putJsonObject("question") {
+                                                put("type", "STRING")
+                                                put("description", "What the user is asking about or wants checked on their screen.")
+                                            }
                                         }
                                     }
                                 })
@@ -183,6 +202,17 @@ object GeminiLiveProtocol {
                 putJsonObject("audio") {
                     put("mimeType", "audio/pcm;rate=$INPUT_SAMPLE_RATE")
                     put("data", base64Pcm16k)
+                }
+            }
+        }.toString()
+    }
+
+    fun buildRealtimeVideoFrame(base64Jpeg: String, mimeType: String = "image/jpeg"): String {
+        return buildJsonObject {
+            putJsonObject("realtimeInput") {
+                putJsonObject("video") {
+                    put("mimeType", mimeType)
+                    put("data", base64Jpeg)
                 }
             }
         }.toString()
@@ -255,7 +285,9 @@ object GeminiLiveProtocol {
                     val id = callObj["id"]?.jsonPrimitive?.contentOrNull ?: ""
                     val name = callObj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
                     val argsObj = runCatching { callObj["args"]?.jsonObject }.getOrNull()
-                    val cmd = argsObj?.get("command")?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val cmd = argsObj?.get("command")?.jsonPrimitive?.contentOrNull
+                        ?: argsObj?.get("question")?.jsonPrimitive?.contentOrNull
+                        ?: ""
                     LiveToolCall(id = id, name = name, commandArgument = cmd)
                 }
                 if (mapped.isNotEmpty()) {

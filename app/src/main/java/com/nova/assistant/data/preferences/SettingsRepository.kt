@@ -41,7 +41,9 @@ data class NovaSettings(
     val wakeWordCooldownMs: Long = WakeWordSettings.DEFAULT_COOLDOWN_MS,
     val wakeWordConversationTimeoutSec: Int = WakeWordSettings.DEFAULT_CONVERSATION_TIMEOUT_SEC,
     val wakeWordReturnToStandby: Boolean = true,
-    val wakeWordSpeakClosingAck: Boolean = true
+    val wakeWordSpeakClosingAck: Boolean = true,
+    val voiceAutoMuteOnPause: Boolean = true,
+    val keepVoiceActiveInBackground: Boolean = true
 ) {
     fun toWakeWordSettings(): WakeWordSettings {
         return WakeWordSettings(
@@ -109,6 +111,8 @@ class SettingsRepository(private val context: Context) {
         val WAKE_WORD_TIMEOUT_SEC = intPreferencesKey("wake_word_timeout_sec")
         val WAKE_WORD_RETURN_TO_STANDBY = booleanPreferencesKey("wake_word_return_to_standby")
         val WAKE_WORD_CLOSING_ACK = booleanPreferencesKey("wake_word_closing_ack")
+        val VOICE_AUTO_MUTE_ON_PAUSE = booleanPreferencesKey("voice_auto_mute_on_pause")
+        val KEEP_VOICE_ACTIVE_IN_BG = booleanPreferencesKey("keep_voice_active_in_bg")
     }
 
     val settingsFlow: Flow<NovaSettings> = context.novaDataStore.data.map { prefs ->
@@ -139,7 +143,9 @@ class SettingsRepository(private val context: Context) {
             wakeWordConversationTimeoutSec = prefs[Keys.WAKE_WORD_TIMEOUT_SEC]
                 ?: WakeWordSettings.DEFAULT_CONVERSATION_TIMEOUT_SEC,
             wakeWordReturnToStandby = prefs[Keys.WAKE_WORD_RETURN_TO_STANDBY] ?: true,
-            wakeWordSpeakClosingAck = prefs[Keys.WAKE_WORD_CLOSING_ACK] ?: true
+            wakeWordSpeakClosingAck = prefs[Keys.WAKE_WORD_CLOSING_ACK] ?: true,
+            voiceAutoMuteOnPause = prefs[Keys.VOICE_AUTO_MUTE_ON_PAUSE] ?: true,
+            keepVoiceActiveInBackground = prefs[Keys.KEEP_VOICE_ACTIVE_IN_BG] ?: true
         )
     }
 
@@ -255,5 +261,13 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setWakeWordSpeakClosingAck(enabled: Boolean) {
         context.novaDataStore.edit { it[Keys.WAKE_WORD_CLOSING_ACK] = enabled }
+    }
+
+    suspend fun setVoiceAutoMuteOnPause(enabled: Boolean) {
+        context.novaDataStore.edit { it[Keys.VOICE_AUTO_MUTE_ON_PAUSE] = enabled }
+    }
+
+    suspend fun setKeepVoiceActiveInBackground(enabled: Boolean) {
+        context.novaDataStore.edit { it[Keys.KEEP_VOICE_ACTIVE_IN_BG] = enabled }
     }
 }

@@ -46,9 +46,17 @@ data class LiveSessionRequestConfig(
     val userGeminiApiKey: String
 )
 
+data class LiveScreenVisionResult(
+    val visualJpegBase64: String? = null,
+    val activePackage: String? = null,
+    val noticeLabel: String? = null,
+    val toolResponseText: String
+)
+
 class GeminiLiveVoiceProvider(
     context: Context,
-    private val onExecuteDeviceCommand: suspend (String) -> String
+    private val onExecuteDeviceCommand: suspend (String) -> String,
+    private val onInspectUserScreen: (suspend (String) -> LiveScreenVisionResult)? = null
 ) {
     private val liveExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         if (!endedExplicitly) {
@@ -100,10 +108,18 @@ class GeminiLiveVoiceProvider(
     private val _isMicMuted = MutableStateFlow(false)
     val isMicMuted: StateFlow<Boolean> = _isMicMuted.asStateFlow()
 
+    private val _isAutoMuted = MutableStateFlow(false)
+    val isAutoMuted: StateFlow<Boolean> = _isAutoMuted.asStateFlow()
+
     private val sessionGen = AtomicLong(0L)
     private var activeWebSocket: WebSocket? = null
     private var connectJob: Job? = null
     private var reconnectJob: Job? = null
+    private var autoMuteWatchdogJob: Job? = null
+
+    private val autoMuteLock = Any()
+    private val autoMuteController = LiveTurnAutoMuteController(initialEnabled = true)
+    private val zeroFrame1920 = ByteArray(1920)
 
     @Volatile
     private var currentConfig: LiveSessionRequestConfig? = null
@@ -147,32 +163,55 @@ class GeminiLiveVoiceProvider(
         }
         audioEngine.onPlaybackStateChanged = { playing ->
             isModelAudioPlaying = playing
+            val now = System.currentTimeMillis()
             if (playing && !isPaused && setupCompleted && !endedExplicitly) {
                 _liveVoiceState.value = LiveVoiceState.SPEAKING
-            } else if (!playing && !isPaused && setupCompleted && !endedExplicitly &&
-                _liveVoiceState.value == LiveVoiceState.SPEAKING
-            ) {
-                _liveVoiceState.value = LiveVoiceState.LISTENING
+                val decision = synchronized(autoMuteLock) {
+                    autoMuteController.onAiOutputActivity(now)
+                }
+                if (decision.autoMutedChanged) {
+                    applyAutoMuteDecision(decision, sendStreamEndIfNeeded = false)
+                }
+            } else if (!playing) {
+                val decision = synchronized(autoMuteLock) {
+                    autoMuteController.onPlaybackEnded(now)
+                }
+                if (decision.autoMutedChanged) {
+                    applyAutoMuteDecision(decision, sendStreamEndIfNeeded = false)
+                }
+                if (!isPaused && setupCompleted && !endedExplicitly &&
+                    _liveVoiceState.value == LiveVoiceState.SPEAKING
+                ) {
+                    _liveVoiceState.value = LiveVoiceState.LISTENING
+                }
             }
         }
         audioEngine.onAudioChunkCaptured = { pcmBytes, rms ->
             val ws = activeWebSocket
-            if (ws != null && setupCompleted && !isPaused && !_isMicMuted.value && !isSystemAckSuppressed && !endedExplicitly) {
+            if (ws != null && setupCompleted && !isPaused && !_isMicMuted.value && !_isAutoMuted.value && !isSystemAckSuppressed && !endedExplicitly) {
+                val now = System.currentTimeMillis()
                 val isSpeakerphoneBleedWindow =
                     audioEngine.isPlaybackOrTailActive() && !audioEngine.hasExternalHeadsetConnected()
                 val isClearNearFieldSpeech = rms >= 0.08f && (!isSpeakerphoneBleedWindow || rms >= 0.24f)
                 if (isClearNearFieldSpeech) {
-                    lastSpeechActivityMs = System.currentTimeMillis()
+                    lastSpeechActivityMs = now
                 }
                 val outboundBytes = if (isSpeakerphoneBleedWindow && rms < 0.24f) {
                     // Send silent PCM for quiet loudspeaker echo tail so server VAD only triggers on real near-field barge-in speech
-                    ByteArray(pcmBytes.size)
+                    if (pcmBytes.size == zeroFrame1920.size) zeroFrame1920 else ByteArray(pcmBytes.size)
                 } else {
                     pcmBytes
                 }
 
                 val b64 = Base64.encodeToString(outboundBytes, Base64.NO_WRAP)
                 ws.send(GeminiLiveProtocol.buildRealtimeAudioFrame(b64))
+
+                val decision = synchronized(autoMuteLock) {
+                    autoMuteController.onAudioFrame(rms, now, isSpeakerphoneBleedWindow)
+                }
+                if (decision.autoMutedChanged || decision.shouldSendAudioStreamEnd) {
+                    applyAutoMuteDecision(decision, sendStreamEndIfNeeded = true)
+                }
             }
         }
         audioEngine.onAudioFocusLost = {
@@ -213,6 +252,13 @@ class GeminiLiveVoiceProvider(
         attemptedModels.clear()
         resumptionHandle = null
         currentConfig = config
+        synchronized(autoMuteLock) {
+            autoMuteController.reset()
+            autoMuteController.setEnabled(config.settings.voiceAutoMuteOnPause)
+        }
+        _isAutoMuted.value = false
+        autoMuteWatchdogJob?.cancel()
+        autoMuteWatchdogJob = null
         _sessionMode.value = config.mode
         _errorMessage.value = null
 
@@ -237,6 +283,12 @@ class GeminiLiveVoiceProvider(
     fun pauseSession(reason: String? = null) {
         if (endedExplicitly || _liveVoiceState.value == LiveVoiceState.DISCONNECTED) return
         isPaused = true
+        synchronized(autoMuteLock) {
+            autoMuteController.reset()
+        }
+        _isAutoMuted.value = false
+        autoMuteWatchdogJob?.cancel()
+        autoMuteWatchdogJob = null
         audioEngine.setMicPaused(true)
         audioEngine.flushPlayback()
         runCatching {
@@ -249,7 +301,7 @@ class GeminiLiveVoiceProvider(
     fun setMicMuted(muted: Boolean) {
         if (_isMicMuted.value == muted) return
         _isMicMuted.value = muted
-        audioEngine.setMicPaused(isPaused || muted || isSystemAckSuppressed)
+        syncMicPauseState()
         if (muted && setupCompleted && !isPaused && !endedExplicitly) {
             // End current user audio turn cleanly so Nova keeps speaking without interruption
             runCatching {
@@ -258,9 +310,18 @@ class GeminiLiveVoiceProvider(
         }
     }
 
+    fun setAutoMuteEnabled(enabled: Boolean) {
+        val decision = synchronized(autoMuteLock) {
+            autoMuteController.setEnabled(enabled)
+        }
+        if (decision.autoMutedChanged) {
+            applyAutoMuteDecision(decision, sendStreamEndIfNeeded = false)
+        }
+    }
+
     fun setSystemAckSuppressed(suppressed: Boolean) {
         isSystemAckSuppressed = suppressed
-        audioEngine.setMicPaused(isPaused || _isMicMuted.value || suppressed)
+        syncMicPauseState()
     }
 
     fun getLastSpeechActivityMs(): Long = lastSpeechActivityMs
@@ -278,7 +339,13 @@ class GeminiLiveVoiceProvider(
             return
         }
         isPaused = false
-        audioEngine.setMicPaused(_isMicMuted.value || isSystemAckSuppressed)
+        synchronized(autoMuteLock) {
+            autoMuteController.reset()
+        }
+        _isAutoMuted.value = false
+        autoMuteWatchdogJob?.cancel()
+        autoMuteWatchdogJob = null
+        syncMicPauseState()
         _errorMessage.value = null
         _connectionDetail.value = "Live · ${_activeModel.value}"
         _liveVoiceState.value = if (isModelAudioPlaying) LiveVoiceState.SPEAKING else LiveVoiceState.LISTENING
@@ -286,6 +353,10 @@ class GeminiLiveVoiceProvider(
 
     fun interruptResponse() {
         audioEngine.flushPlayback()
+        val decision = synchronized(autoMuteLock) {
+            autoMuteController.onManualInterruptOrUnmute(System.currentTimeMillis())
+        }
+        applyAutoMuteDecision(decision, sendStreamEndIfNeeded = false)
         if (!endedExplicitly && setupCompleted) {
             _liveVoiceState.value = if (isPaused) LiveVoiceState.PAUSED else LiveVoiceState.LISTENING
         }
@@ -300,6 +371,12 @@ class GeminiLiveVoiceProvider(
         isPaused = false
         isSystemAckSuppressed = false
         _isMicMuted.value = false
+        synchronized(autoMuteLock) {
+            autoMuteController.reset()
+        }
+        _isAutoMuted.value = false
+        autoMuteWatchdogJob?.cancel()
+        autoMuteWatchdogJob = null
         setupCompleted = false
         reconnectJob?.cancel()
         reconnectJob = null
@@ -318,6 +395,50 @@ class GeminiLiveVoiceProvider(
         _connectionDetail.value = null
         _errorMessage.value = null
         _liveVoiceState.value = LiveVoiceState.DISCONNECTED
+    }
+
+    private fun syncMicPauseState() {
+        audioEngine.setMicPaused(
+            isPaused || _isMicMuted.value || _isAutoMuted.value || isSystemAckSuppressed
+        )
+    }
+
+    private fun applyAutoMuteDecision(
+        decision: AutoMuteDecision,
+        sendStreamEndIfNeeded: Boolean
+    ) {
+        if (sendStreamEndIfNeeded && decision.shouldSendAudioStreamEnd && setupCompleted && !isPaused && !endedExplicitly) {
+            runCatching {
+                activeWebSocket?.send(GeminiLiveProtocol.buildAudioStreamEndFrame())
+            }
+        }
+        _isAutoMuted.value = decision.isAutoMuted
+        syncMicPauseState()
+        if (decision.isAutoMuted) {
+            ensureAutoMuteWatchdogRunning()
+        } else {
+            autoMuteWatchdogJob?.cancel()
+            autoMuteWatchdogJob = null
+        }
+    }
+
+    private fun ensureAutoMuteWatchdogRunning() {
+        if (autoMuteWatchdogJob?.isActive == true) return
+        autoMuteWatchdogJob = scope.launch {
+            while (!endedExplicitly && _isAutoMuted.value) {
+                delay(750L)
+                val decision = synchronized(autoMuteLock) {
+                    autoMuteController.evaluateWatchdog(
+                        nowMs = System.currentTimeMillis(),
+                        isPlaybackActive = isPlaybackOrTailActive()
+                    )
+                }
+                if (decision.autoMutedChanged) {
+                    applyAutoMuteDecision(decision, sendStreamEndIfNeeded = false)
+                    break
+                }
+            }
+        }
     }
 
     suspend fun testTokenEndpoint(rawUrl: String): Result<String> = withContext(Dispatchers.IO) {
@@ -495,7 +616,13 @@ class GeminiLiveVoiceProvider(
                     setupCompleted = true
                     reconnectAttempts = 0
                     lastSpeechActivityMs = System.currentTimeMillis()
-                    audioEngine.setMicPaused(isPaused || _isMicMuted.value || isSystemAckSuppressed)
+                    synchronized(autoMuteLock) {
+                        autoMuteController.reset()
+                    }
+                    _isAutoMuted.value = false
+                    autoMuteWatchdogJob?.cancel()
+                    autoMuteWatchdogJob = null
+                    syncMicPauseState()
                     _errorMessage.value = null
                     _connectionDetail.value = "Live · $modelId"
                     _liveVoiceState.value = if (isPaused) LiveVoiceState.PAUSED else LiveVoiceState.LISTENING
@@ -503,6 +630,12 @@ class GeminiLiveVoiceProvider(
 
                 is LiveServerEvent.AudioChunk -> {
                     if (isPaused || endedExplicitly) continue
+                    val aiDecision = synchronized(autoMuteLock) {
+                        autoMuteController.onAiOutputActivity(System.currentTimeMillis())
+                    }
+                    if (aiDecision.autoMutedChanged) {
+                        applyAutoMuteDecision(aiDecision, sendStreamEndIfNeeded = false)
+                    }
                     val pcmBytes = runCatching { Base64.decode(event.pcmBase64, Base64.DEFAULT) }.getOrNull()
                     if (pcmBytes != null && pcmBytes.isNotEmpty()) {
                         audioEngine.enqueuePlaybackPcm(pcmBytes)
@@ -511,7 +644,11 @@ class GeminiLiveVoiceProvider(
 
                 is LiveServerEvent.InputTranscript -> {
                     if (isLikelySelfEcho(event.text, config.mode)) continue
-                    lastSpeechActivityMs = System.currentTimeMillis()
+                    val now = System.currentTimeMillis()
+                    lastSpeechActivityMs = now
+                    synchronized(autoMuteLock) {
+                        autoMuteController.onInputTranscript(now)
+                    }
                     upsertTranscript(
                         isUserInput = true,
                         rawText = event.text,
@@ -539,8 +676,15 @@ class GeminiLiveVoiceProvider(
                 }
 
                 is LiveServerEvent.OutputTranscript -> {
+                    val now = System.currentTimeMillis()
+                    val aiDecision = synchronized(autoMuteLock) {
+                        autoMuteController.onAiOutputActivity(now)
+                    }
+                    if (aiDecision.autoMutedChanged) {
+                        applyAutoMuteDecision(aiDecision, sendStreamEndIfNeeded = false)
+                    }
                     lastOutputSnippet = GeminiLiveProtocol.mergeTranscriptChunk(lastOutputSnippet, event.text)
-                    lastOutputTimestampMs = System.currentTimeMillis()
+                    lastOutputTimestampMs = now
                     upsertTranscript(
                         isUserInput = false,
                         rawText = event.text,
@@ -554,6 +698,15 @@ class GeminiLiveVoiceProvider(
                     finalizeActiveEntries()
                     activeInputEntryId = null
                     activeOutputEntryId = null
+                    val turnDecision = synchronized(autoMuteLock) {
+                        autoMuteController.onTurnComplete(
+                            isPlaybackActive = isPlaybackOrTailActive(),
+                            nowMs = System.currentTimeMillis()
+                        )
+                    }
+                    if (turnDecision.autoMutedChanged) {
+                        applyAutoMuteDecision(turnDecision, sendStreamEndIfNeeded = false)
+                    }
                     if (!isModelAudioPlaying && !isPaused && !endedExplicitly) {
                         _liveVoiceState.value = LiveVoiceState.LISTENING
                     }
@@ -563,28 +716,71 @@ class GeminiLiveVoiceProvider(
                     finalizeActiveEntries()
                     activeOutputEntryId = null
                     audioEngine.flushPlayback()
+                    val intDecision = synchronized(autoMuteLock) {
+                        autoMuteController.onInterrupted(System.currentTimeMillis())
+                    }
+                    if (intDecision.autoMutedChanged) {
+                        applyAutoMuteDecision(intDecision, sendStreamEndIfNeeded = false)
+                    }
                     if (!isPaused && !endedExplicitly) {
                         _liveVoiceState.value = LiveVoiceState.LISTENING
                     }
                 }
 
                 is LiveServerEvent.ToolCallRequest -> {
+                    val toolDecision = synchronized(autoMuteLock) {
+                        autoMuteController.onToolCallStarted(System.currentTimeMillis())
+                    }
+                    if (toolDecision.autoMutedChanged) {
+                        applyAutoMuteDecision(toolDecision, sendStreamEndIfNeeded = false)
+                    }
                     scope.launch {
                         for (call in event.calls) {
-                            if (call.name == "trigger_nova_device_command") {
-                                val outcome = runCatching {
-                                    onExecuteDeviceCommand(call.commandArgument)
-                                }.getOrElse { err ->
-                                    "Could not execute command: ${err.localizedMessage ?: "unknown error"}"
-                                }
-                                appendSystemNotice(outcome)
-                                webSocket.send(
-                                    GeminiLiveProtocol.buildToolResponseFrame(
-                                        callId = call.id,
-                                        name = call.name,
-                                        resultMessage = outcome
+                            when {
+                                call.name == GeminiLiveProtocol.TOOL_INSPECT_USER_SCREEN ||
+                                    (call.name == GeminiLiveProtocol.TOOL_DEVICE_COMMAND &&
+                                        isScreenVisionQuery(call.commandArgument)) -> {
+                                    val vision = runCatching {
+                                        onInspectUserScreen?.invoke(call.commandArgument)
+                                            ?: LiveScreenVisionResult(
+                                                toolResponseText = "Screen vision is unavailable right now."
+                                            )
+                                    }.getOrElse { err ->
+                                        LiveScreenVisionResult(
+                                            toolResponseText = "Could not capture screen: ${err.localizedMessage ?: "unknown error"}"
+                                        )
+                                    }
+
+                                    vision.visualJpegBase64?.takeIf { it.isNotBlank() }?.let { jpegB64 ->
+                                        webSocket.send(GeminiLiveProtocol.buildRealtimeVideoFrame(jpegB64))
+                                    }
+                                    vision.noticeLabel?.takeIf { it.isNotBlank() }?.let { label ->
+                                        appendSystemNotice(label)
+                                    }
+                                    webSocket.send(
+                                        GeminiLiveProtocol.buildToolResponseFrame(
+                                            callId = call.id,
+                                            name = call.name,
+                                            resultMessage = vision.toolResponseText
+                                        )
                                     )
-                                )
+                                }
+
+                                call.name == GeminiLiveProtocol.TOOL_DEVICE_COMMAND -> {
+                                    val outcome = runCatching {
+                                        onExecuteDeviceCommand(call.commandArgument)
+                                    }.getOrElse { err ->
+                                        "Could not execute command: ${err.localizedMessage ?: "unknown error"}"
+                                    }
+                                    appendSystemNotice(outcome)
+                                    webSocket.send(
+                                        GeminiLiveProtocol.buildToolResponseFrame(
+                                            callId = call.id,
+                                            name = call.name,
+                                            resultMessage = outcome
+                                        )
+                                    )
+                                }
                             }
                         }
                     }
@@ -803,6 +999,16 @@ class GeminiLiveVoiceProvider(
             isFinal = true
         )).takeLast(MAX_TRANSCRIPT_ITEMS)
         _transcripts.value = updated
+    }
+
+    private fun isScreenVisionQuery(raw: String): Boolean {
+        val lower = raw.trim().lowercase()
+        if (lower.isEmpty()) return false
+        return lower.contains("screen") ||
+            lower.contains("looking at") ||
+            lower.contains("what do you see") ||
+            lower.contains("what am i viewing") ||
+            lower.contains("read this")
     }
 
     companion object {

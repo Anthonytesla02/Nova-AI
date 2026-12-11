@@ -61,11 +61,14 @@ import com.nova.assistant.domain.VoiceSessionMode
 import com.nova.assistant.domain.VoiceTranscriptEntry
 import com.nova.assistant.domain.VoiceTranscriptSpeaker
 import com.nova.assistant.voice.GeminiLiveVoiceProvider
+import com.nova.assistant.voice.LiveScreenVisionResult
 import com.nova.assistant.voice.LiveSessionRequestConfig
+import com.nova.assistant.voice.LiveVoiceForegroundService
 import com.nova.assistant.voice.NovaSpeechRecognizer
 import com.nova.assistant.voice.NovaTextToSpeech
 import com.nova.assistant.wakeword.WakeWordManager
 import com.nova.assistant.wakeword.WakeWordSensitivity
+import com.nova.assistant.wakeword.WakeWordService
 import com.nova.assistant.wakeword.WakeWordState
 import com.nova.assistant.wakeword.WakeWordStatusSnapshot
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -108,9 +111,15 @@ class NovaCoordinator(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + coordinatorExceptionHandler)
 
     val liveVoiceProvider: GeminiLiveVoiceProvider by lazy {
-        GeminiLiveVoiceProvider(context) { cmd ->
-            executeVoiceRoutedCommand(cmd)
-        }
+        GeminiLiveVoiceProvider(
+            context = context,
+            onExecuteDeviceCommand = { cmd ->
+                executeVoiceRoutedCommand(cmd)
+            },
+            onInspectUserScreen = { question ->
+                inspectUserScreenForLive(question)
+            }
+        )
     }
 
     private val conversationDao = database.conversationDao()
@@ -221,6 +230,7 @@ class NovaCoordinator(
     val liveErrorMessage: StateFlow<String?> = liveVoiceProvider.errorMessage
     val liveActiveModel: StateFlow<String> = liveVoiceProvider.activeModel
     val isLiveMicMuted: StateFlow<Boolean> = liveVoiceProvider.isMicMuted
+    val isLiveAutoMuted: StateFlow<Boolean> = liveVoiceProvider.isAutoMuted
 
     @Volatile
     private var overlayScreenInteractive = true
@@ -370,6 +380,13 @@ class NovaCoordinator(
         scope.launch {
             demonstrationRecorder.recordingState.collect {
                 syncAccessibilityMonitoring()
+            }
+        }
+        scope.launch {
+            liveVoiceProvider.liveVoiceState.collect { state ->
+                if (state == LiveVoiceState.DISCONNECTED || state == LiveVoiceState.ERROR) {
+                    LiveVoiceForegroundService.stop(context)
+                }
             }
         }
     }
@@ -696,9 +713,11 @@ class NovaCoordinator(
 
     fun pauseLiveVoice() {
         liveVoiceProvider.pauseSession()
+        LiveVoiceForegroundService.stop(context)
     }
 
     fun resumeLiveVoice() {
+        ensureLiveBackgroundServiceIfNeeded(settings.value, voiceSessionMode.value)
         liveVoiceProvider.resumeSession()
     }
 
@@ -712,6 +731,26 @@ class NovaCoordinator(
 
     fun toggleLiveMicMuted() {
         liveVoiceProvider.toggleMicMuted()
+    }
+
+    fun setVoiceAutoMuteOnPause(enabled: Boolean) {
+        liveVoiceProvider.setAutoMuteEnabled(enabled)
+        scope.launch {
+            settingsRepository.setVoiceAutoMuteOnPause(enabled)
+        }
+    }
+
+    fun setKeepVoiceActiveInBackground(enabled: Boolean) {
+        scope.launch {
+            settingsRepository.setKeepVoiceActiveInBackground(enabled)
+            if (!enabled) {
+                LiveVoiceForegroundService.stop(context)
+            } else if (liveVoiceState.value != LiveVoiceState.DISCONNECTED &&
+                liveVoiceState.value != LiveVoiceState.PAUSED
+            ) {
+                ensureLiveBackgroundServiceIfNeeded(settings.value.copy(keepVoiceActiveInBackground = true), voiceSessionMode.value)
+            }
+        }
     }
 
     fun switchVoiceSessionMode(mode: VoiceSessionMode) {
@@ -773,6 +812,12 @@ class NovaCoordinator(
             return
         }
         val state = liveVoiceState.value
+        val canStayAliveAcrossApps = settings.value.keepVoiceActiveInBackground &&
+            voiceSessionMode.value == VoiceSessionMode.COMPANION &&
+            (WakeWordService.getActiveService() != null || LiveVoiceForegroundService.isRunning())
+        if (canStayAliveAcrossApps && state != LiveVoiceState.DISCONNECTED && state != LiveVoiceState.PAUSED) {
+            return
+        }
         if (state != LiveVoiceState.DISCONNECTED && state != LiveVoiceState.PAUSED) {
             liveVoiceProvider.pauseSession("Paused automatically while Nova is in the background")
         }
@@ -782,6 +827,7 @@ class NovaCoordinator(
         val snapshotTranscripts = liveTranscripts.value
         val modeSnapshot = voiceSessionMode.value
         liveVoiceProvider.endSession()
+        LiveVoiceForegroundService.stop(context)
 
         if (modeSnapshot == VoiceSessionMode.COMPANION && snapshotTranscripts.isNotEmpty()) {
             scope.launch {
@@ -832,11 +878,78 @@ class NovaCoordinator(
         )
     }
 
+    private fun ensureLiveBackgroundServiceIfNeeded(
+        settings: NovaSettings,
+        mode: VoiceSessionMode
+    ) {
+        if (mode != VoiceSessionMode.COMPANION || !settings.keepVoiceActiveInBackground) {
+            LiveVoiceForegroundService.stop(context)
+            return
+        }
+        if (WakeWordService.getActiveService() != null) {
+            // WakeWordService already owns the active microphone foreground service slot
+            return
+        }
+        LiveVoiceForegroundService.startOrUpdate(
+            context = context,
+            screenVisionReady = PermissionHelper.isAccessibilityEnabled(context)
+        )
+    }
+
+    private suspend fun inspectUserScreenForLive(question: String): LiveScreenVisionResult {
+        refreshPermissions()
+        val accessibility = NovaAccessibilityService.instance
+            ?: return LiveScreenVisionResult(
+                visualJpegBase64 = null,
+                activePackage = null,
+                noticeLabel = "Enable Nova Accessibility Service in Setup for screen vision",
+                toolResponseText = "Nova Accessibility Service is currently disabled. Tell the user concisely in one sentence to enable 'Nova UI Automation' in Setup -> Accessibility Service so you can see their screen on command."
+            )
+
+        val snapshot = accessibility.captureScreenForVision(maxDimensionPx = 960, jpegQuality = 74)
+        val pkgName = snapshot.activePackage?.takeIf { it.isNotBlank() } ?: "current screen"
+        val cleanQuestion = question.trim()
+
+        val responseText = buildString {
+            if (snapshot.visualJpegBase64 != null) {
+                append("Live screenshot captured and attached in the video image stream for $pkgName.")
+            } else {
+                append("Visual screenshot could not be captured (${snapshot.screenshotError ?: "unavailable"}), reading UI elements instead for $pkgName.")
+            }
+            if (!snapshot.screenSummary.isNullOrBlank()) {
+                append("\n\nActive screen text & controls:\n")
+                append(snapshot.screenSummary.take(1800))
+            } else if (snapshot.visualJpegBase64 == null) {
+                append("\nNo accessible text elements were exposed on this window.")
+            }
+            if (cleanQuestion.isNotEmpty()) {
+                append("\n\nUser asked: \"$cleanQuestion\". Answer naturally and concisely from the live screen image and context.")
+            } else {
+                append("\nDescribe what you visibly see on the screen naturally and concisely.")
+            }
+        }
+
+        val shortPkg = pkgName.substringAfterLast('.').ifBlank { "screen" }
+        val notice = if (snapshot.visualJpegBase64 != null) {
+            "Looked at screen ($shortPkg)"
+        } else {
+            "Inspected screen ($shortPkg)"
+        }
+
+        return LiveScreenVisionResult(
+            visualJpegBase64 = snapshot.visualJpegBase64,
+            activePackage = snapshot.activePackage,
+            noticeLabel = notice,
+            toolResponseText = responseText
+        )
+    }
+
     private fun startLiveSession(mode: VoiceSessionMode, resetTranscripts: Boolean) {
         speechRecognizer.stopListening()
         textToSpeech.stop()
         scope.launch {
             val s = settingsRepository.settingsFlow.first()
+            ensureLiveBackgroundServiceIfNeeded(s, mode)
             val memorySnapshot = if (mode == VoiceSessionMode.COMPANION) {
                 buildMemoryPromptSnapshot()
             } else {
@@ -858,6 +971,7 @@ class NovaCoordinator(
     private suspend fun restartLiveWithLatestSettings() {
         val s = settingsRepository.settingsFlow.first()
         val mode = voiceSessionMode.value
+        ensureLiveBackgroundServiceIfNeeded(s, mode)
         val memorySnapshot = if (mode == VoiceSessionMode.COMPANION) buildMemoryPromptSnapshot() else null
         liveVoiceProvider.updateSessionConfigAndRestart(
             LiveSessionRequestConfig(

@@ -64,6 +64,12 @@
             android:foregroundServiceType="microphone" />
 
         <service
+            android:name=".voice.LiveVoiceForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
+        <service
             android:name=".accessibility.NovaAccessibilityService"
             android:exported="true"
             android:label="@string/accessibility_service_label"

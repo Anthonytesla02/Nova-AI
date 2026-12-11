@@ -184,15 +184,15 @@ class AndroidLiveAudioEngine(private val context: Context) {
                         }
                         continue
                     }
-                    val copy = buffer.copyOf(read)
-                    val rms = computeNormalizedRms(copy, read)
+                    val rms = computeNormalizedRms(buffer, read)
                     val now = System.currentTimeMillis()
                     if (now - lastMeterEmitMs >= 85L || kotlin.math.abs(rms - lastMeterValue) >= 0.045f) {
                         lastMeterEmitMs = now
                         lastMeterValue = rms
                         onMicLevelUpdated?.invoke(rms)
                     }
-                    onAudioChunkCaptured?.invoke(copy, rms)
+                    val outboundSlice = if (read == buffer.size) buffer else buffer.copyOf(read)
+                    onAudioChunkCaptured?.invoke(outboundSlice, rms)
                 } else if (read < 0) {
                     onAudioError?.invoke("Microphone stream interrupted (code $read).")
                     break
@@ -223,7 +223,7 @@ class AndroidLiveAudioEngine(private val context: Context) {
                 }
                 playbackTailUntilMs = System.currentTimeMillis() + 340L
                 if (playbackQueue.isEmpty && activeSpeaking) {
-                    delay(180L)
+                    delay(150L)
                     if (playbackQueue.isEmpty && isActive) {
                         isWritingPlayback = false
                         activeSpeaking = false

@@ -26,10 +26,16 @@ object LivePromptBuilder {
                 - $languageLine
 
                 DEVICE COMMANDS & NOVA SKILLS:
-                - Call `trigger_nova_device_command` ONLY when the user gives a clear, explicit Android control request with an action verb (for example: "open Chrome", "open my saved skills", "read my screen", "scroll down", "go home", or "run my morning workflow").
+                - Call `trigger_nova_device_command` ONLY when the user gives a clear, explicit Android control request with an action verb (for example: "open Chrome", "open my saved skills", "scroll down", "go home", or "run my morning workflow").
                 - NEVER call `trigger_nova_device_command` for casual topics, single nouns (such as "radio" or "sports"), greetings, or ordinary questions — answer those directly in spoken conversation instead.
                 - Do NOT narrate internal tool routing or claim an action succeeded before `trigger_nova_device_command` finishes.
-                - Do NOT fabricate tool capabilities outside `trigger_nova_device_command`.
+
+                SCREEN VISION (ON-COMMAND):
+                - You can see the user's current Android screen on demand by calling `inspect_user_screen`.
+                - Call `inspect_user_screen` whenever the user asks what is on their screen, asks you to look at, read, explain, or identify something visible on their phone (for example: "what's on my screen?", "what am I looking at?", "look at this", "read this error/article", or "what is in this picture?").
+                - Only call `inspect_user_screen` when the user actually asks about or refers to what is currently on their screen.
+                - Once `inspect_user_screen` attaches the live screen frame and UI text context, answer naturally in 1 to 3 spoken sentences based only on what you actually observe. If Accessibility isn't enabled yet, tell the user clearly in one sentence to enable Nova UI Automation in Setup -> Accessibility Service.
+                - Do NOT fabricate tool capabilities outside `trigger_nova_device_command` and `inspect_user_screen`.
                 """.trimIndent()
             )
 

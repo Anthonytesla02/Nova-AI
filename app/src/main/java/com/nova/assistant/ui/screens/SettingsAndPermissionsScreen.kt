@@ -230,8 +230,8 @@ fun SettingsAndPermissionsScreen(
         item {
             PermissionCard(
                 icon = Icons.Default.AccessibilityNew,
-                title = "Accessibility Service (Nova UI Automation)",
-                description = "Allows Nova to inspect screen controls, tap buttons, scroll, swipe, and enter search text when you instruct it.",
+                title = "Accessibility Service (Screen Vision & UI Automation)",
+                description = "Lets Nova visually see and read your active screen on command during conversation, plus tap, scroll, and type when you instruct it.",
                 granted = permissions.accessibilityEnabled,
                 actionLabel = if (permissions.accessibilityEnabled) "Manage Service" else "Enable Service",
                 onAction = {
@@ -1059,6 +1059,54 @@ fun SettingsAndPermissionsScreen(
                             checked = settings.showVoiceTranscript,
                             onCheckedChange = { show ->
                                 scope.launch { coordinator.settingsRepository.setShowVoiceTranscript(show) }
+                            }
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-mute after pause",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = NovaTextPrimary
+                            )
+                            Text(
+                                text = "Mutes your mic automatically once you finish speaking so background noise won't interrupt Nova, and unmutes immediately after Nova replies.",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = NovaTextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = settings.voiceAutoMuteOnPause,
+                            onCheckedChange = { enabled ->
+                                coordinator.setVoiceAutoMuteOnPause(enabled)
+                            }
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Keep live voice active across apps",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = NovaTextPrimary
+                            )
+                            Text(
+                                text = "Lets you switch to other apps mid-conversation and ask Nova what's on your screen without tapping a button.",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = NovaTextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = settings.keepVoiceActiveInBackground,
+                            onCheckedChange = { enabled ->
+                                coordinator.setKeepVoiceActiveInBackground(enabled)
                             }
                         )
                     }

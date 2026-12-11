@@ -2,7 +2,7 @@
 <resources>
     <string name="app_name">Nova</string>
     <string name="accessibility_service_label">Nova UI Automation</string>
-    <string name="accessibility_service_description">Allows Nova to inspect on-screen elements, open apps, scroll, type into search fields, and tap controls only when you explicitly ask Nova to perform a task.</string>
+    <string name="accessibility_service_description">Allows Nova to inspect and visually capture your screen on command, open apps, scroll, type into search fields, and tap controls only when you ask Nova.</string>
     <string name="overlay_notification_channel_name">Nova Floating Assistant</string>
     <string name="overlay_notification_title">Nova is active</string>
     <string name="overlay_notification_body">Tap the floating avatar anytime to talk or run a quick action.</string>

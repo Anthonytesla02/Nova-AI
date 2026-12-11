@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
@@ -75,6 +76,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,6 +90,7 @@ import com.nova.assistant.domain.VoiceSessionMode
 import com.nova.assistant.domain.VoiceTranscriptEntry
 import com.nova.assistant.domain.VoiceTranscriptSpeaker
 import com.nova.assistant.ui.components.NovaAvatarCanvas
+import com.nova.assistant.util.PermissionHelper
 import com.nova.assistant.wakeword.WakeWordTimeoutPhase
 import com.nova.assistant.ui.theme.NovaAmber
 import com.nova.assistant.ui.theme.NovaCoral
@@ -110,6 +113,7 @@ fun VoiceModeScreen(
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val liveState by coordinator.liveVoiceState.collectAsState()
     val sessionMode by coordinator.voiceSessionMode.collectAsState()
@@ -125,7 +129,10 @@ fun VoiceModeScreen(
     val isOnline by coordinator.isOnline.collectAsState()
     val avatarState by coordinator.avatarState.collectAsState()
     val isMicMuted by coordinator.isLiveMicMuted.collectAsState()
+    val isAutoMuted by coordinator.isLiveAutoMuted.collectAsState()
     val wakeWordStatus by coordinator.wakeWordStatus.collectAsState()
+
+    val isEffectivelyMuted = isMicMuted || isAutoMuted
 
     BackHandler {
         onClose()
@@ -160,15 +167,15 @@ fun VoiceModeScreen(
         1f
     }
 
-    val effectiveRms = if (isMicMuted) 0f else rmsLevel.coerceIn(0f, 1f)
+    val effectiveRms = if (isEffectivelyMuted) 0f else rmsLevel.coerceIn(0f, 1f)
     val smoothRms by animateFloatAsState(
         targetValue = effectiveRms,
         animationSpec = tween(durationMillis = 85),
         label = "smooth_rms"
     )
     val haloScale = when (liveState) {
-        LiveVoiceState.SPEAKING -> 1f + if (isMicMuted) 0.10f else smoothRms * 0.28f
-        LiveVoiceState.LISTENING -> if (isMicMuted) 1f else 1f + smoothRms * 0.28f
+        LiveVoiceState.SPEAKING -> 1f + if (isEffectivelyMuted) 0.10f else smoothRms * 0.28f
+        LiveVoiceState.LISTENING -> if (isEffectivelyMuted) 1f else 1f + smoothRms * 0.28f
         LiveVoiceState.CONNECTING, LiveVoiceState.THINKING, LiveVoiceState.RECONNECTING -> idlePulse
         else -> 1f
     }
@@ -178,6 +185,7 @@ fun VoiceModeScreen(
         liveState == LiveVoiceState.PAUSED -> NovaAmber
         liveState == LiveVoiceState.SPEAKING -> NovaCyan
         isMicMuted && liveState == LiveVoiceState.LISTENING -> NovaAmber
+        isAutoMuted -> NovaIndigo
         liveState == LiveVoiceState.LISTENING -> NovaEmerald
         liveState == LiveVoiceState.CONNECTING ||
             liveState == LiveVoiceState.THINKING ||
@@ -229,6 +237,8 @@ fun VoiceModeScreen(
                                 "Still there? Speak to stay live"
                             isMicMuted && liveState == LiveVoiceState.SPEAKING -> "Mic Muted · Nova Speaking"
                             isMicMuted && liveState == LiveVoiceState.LISTENING -> "Mic Muted · Ready"
+                            isAutoMuted && liveState == LiveVoiceState.SPEAKING -> "Auto-muted · Nova Speaking"
+                            isAutoMuted -> "Auto-muted · Nova Replying"
                             else -> connectionDetail ?: when (liveState) {
                                 LiveVoiceState.LISTENING -> "Live · $activeModel"
                                 LiveVoiceState.SPEAKING -> "Speaking · $activeModel"
@@ -306,6 +316,84 @@ fun VoiceModeScreen(
                     onClick = { coordinator.switchVoiceSessionMode(VoiceSessionMode.LIVE_TRANSLATOR) },
                     modifier = Modifier.weight(1f)
                 )
+            }
+        }
+
+        // Slim Quick Status Strip: Auto-Mute on Pause + Screen Vision Status
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp)
+        ) {
+            Surface(
+                onClick = { coordinator.setVoiceAutoMuteOnPause(!settings.voiceAutoMuteOnPause) },
+                shape = RoundedCornerShape(12.dp),
+                color = if (settings.voiceAutoMuteOnPause) NovaCyan.copy(alpha = 0.14f) else NovaSurface,
+                border = BorderStroke(
+                    1.dp,
+                    if (settings.voiceAutoMuteOnPause) NovaCyan.copy(alpha = 0.5f) else NovaSurfaceBorder
+                ),
+                modifier = Modifier.weight(1f)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MicOff,
+                        contentDescription = null,
+                        tint = if (settings.voiceAutoMuteOnPause) NovaCyan else NovaTextSecondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (settings.voiceAutoMuteOnPause) "Auto-mute: ON" else "Auto-mute: OFF",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (settings.voiceAutoMuteOnPause) NovaCyan else NovaTextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            if (sessionMode == VoiceSessionMode.COMPANION) {
+                val visionReady = permissions.accessibilityEnabled
+                Surface(
+                    onClick = {
+                        if (!visionReady) {
+                            context.startActivity(PermissionHelper.buildAccessibilitySettingsIntent())
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (visionReady) NovaEmerald.copy(alpha = 0.14f) else NovaAmber.copy(alpha = 0.14f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (visionReady) NovaEmerald.copy(alpha = 0.5f) else NovaAmber.copy(alpha = 0.5f)
+                    ),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (visionReady) Icons.Default.CheckCircle else Icons.Default.Visibility,
+                            contentDescription = null,
+                            tint = if (visionReady) NovaEmerald else NovaAmber,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (visionReady) "Screen vision ready" else "Enable screen vision",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (visionReady) NovaEmerald else NovaAmber,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
         }
 
@@ -442,13 +530,20 @@ fun VoiceModeScreen(
                     LiveVoiceState.CONNECTING -> "Connecting to Nova Live..."
                     LiveVoiceState.LISTENING -> when {
                         isMicMuted -> "Mic muted — tap Unmute to speak"
+                        isAutoMuted -> "Auto-muted — Nova is replying..."
                         sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Listening for either speaker..."
                         else -> "Listening — speak naturally"
                     }
-                    LiveVoiceState.THINKING -> "Understanding..."
+                    LiveVoiceState.THINKING -> if (isAutoMuted) {
+                        "Auto-muted · Nova is replying..."
+                    } else {
+                        "Understanding..."
+                    }
                     LiveVoiceState.SPEAKING -> when {
                         isMicMuted && sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Interpreting (mic muted)"
                         isMicMuted -> "Nova is speaking (mic muted)"
+                        isAutoMuted && sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Interpreting (auto-muted)"
+                        isAutoMuted -> "Nova is speaking (auto-muted — tap Interrupt to chime in)"
                         sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Interpreting live..."
                         else -> "Nova is speaking (speak or tap to interrupt)"
                     }
@@ -461,10 +556,10 @@ fun VoiceModeScreen(
             Text(
                 text = stateHeadline,
                 style = MaterialTheme.typography.titleMedium,
-                color = if (isMicMuted && (liveState == LiveVoiceState.LISTENING || liveState == LiveVoiceState.SPEAKING)) {
-                    NovaAmber
-                } else {
-                    NovaTextPrimary
+                color = when {
+                    isMicMuted && (liveState == LiveVoiceState.LISTENING || liveState == LiveVoiceState.SPEAKING) -> NovaAmber
+                    isAutoMuted -> NovaCyan
+                    else -> NovaTextPrimary
                 },
                 fontWeight = FontWeight.SemiBold,
                 textAlign = TextAlign.Center

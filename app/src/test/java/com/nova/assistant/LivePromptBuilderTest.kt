@@ -21,6 +21,7 @@ class LivePromptBuilderTest {
         assertTrue(prompt.contains("NEVER read Markdown formatting"))
         assertTrue(prompt.contains("Strict default language:"))
         assertTrue(prompt.contains("trigger_nova_device_command"))
+        assertTrue(prompt.contains("inspect_user_screen"))
         assertTrue(prompt.contains("NEVER call `trigger_nova_device_command` for casual topics"))
         assertTrue(prompt.contains("Prefers concise spoken briefings"))
     }

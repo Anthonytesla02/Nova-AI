@@ -2,18 +2,36 @@ package com.nova.assistant.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.util.Base64
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
 import com.nova.assistant.domain.AvatarCueType
 import com.nova.assistant.domain.AvatarScreenCue
 import com.nova.assistant.domain.ScrollDirection
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+data class LiveScreenSnapshot(
+    val activePackage: String?,
+    val screenSummary: String?,
+    val visualJpegBase64: String?,
+    val screenshotError: String? = null
+)
 
 class NovaAccessibilityService : AccessibilityService() {
 
@@ -240,6 +258,117 @@ class NovaAccessibilityService : AccessibilityService() {
 
     fun activePackageName(): String? {
         return rootInActiveWindow?.packageName?.toString()
+    }
+
+    suspend fun captureScreenForVision(
+        maxDimensionPx: Int = 960,
+        jpegQuality: Int = 74
+    ): LiveScreenSnapshot {
+        val pkg = activePackageName()
+        val summary = inspectActiveScreenSummary(maxItems = 26)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return LiveScreenSnapshot(
+                activePackage = pkg,
+                screenSummary = summary,
+                visualJpegBase64 = null,
+                screenshotError = "Visual screenshot requires Android 11+ (using UI text summary)."
+            )
+        }
+        val (b64, err) = captureScreenshotJpegBase64(maxDimensionPx, jpegQuality)
+        return LiveScreenSnapshot(
+            activePackage = pkg,
+            screenSummary = summary,
+            visualJpegBase64 = b64,
+            screenshotError = err
+        )
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun captureScreenshotJpegBase64(
+        maxDimensionPx: Int,
+        jpegQuality: Int
+    ): Pair<String?, String?> {
+        val deferred = CompletableDeferred<Pair<Bitmap?, String?>>()
+        val executor = ContextCompat.getMainExecutor(this)
+        runCatching {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                executor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        var hwBitmap: Bitmap? = null
+                        var softBitmap: Bitmap? = null
+                        try {
+                            hwBitmap = Bitmap.wrapHardwareBuffer(
+                                screenshot.hardwareBuffer,
+                                screenshot.colorSpace
+                            )
+                            softBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                            if (softBitmap == null) {
+                                deferred.complete(null to "Could not decode screen bitmap.")
+                            } else {
+                                deferred.complete(softBitmap to null)
+                            }
+                        } catch (t: Throwable) {
+                            softBitmap?.recycle()
+                            deferred.complete(null to (t.localizedMessage ?: "Screen capture error."))
+                        } finally {
+                            hwBitmap?.recycle()
+                            runCatching { screenshot.hardwareBuffer.close() }
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        val reason = when (errorCode) {
+                            ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT ->
+                                "Screen capture rate-limited; try again in a second."
+                            ERROR_TAKE_SCREENSHOT_SECURE_WINDOW ->
+                                "This app prevents screenshots due to a protected/secure screen."
+                            else -> "Screenshot unavailable (error $errorCode)."
+                        }
+                        deferred.complete(null to reason)
+                    }
+                }
+            )
+        }.onFailure { err ->
+            deferred.complete(null to (err.localizedMessage ?: "Could not request screenshot."))
+        }
+
+        val (rawBitmap, failureReason) = withTimeoutOrNull(3_500L) { deferred.await() }
+            ?: (null to "Screen capture timed out.")
+        if (rawBitmap == null) {
+            return null to failureReason
+        }
+
+        return withContext(Dispatchers.Default) {
+            var scaledBitmap: Bitmap? = null
+            try {
+                val maxEdge = max(rawBitmap.width, rawBitmap.height).coerceAtLeast(1)
+                val scale = min(1f, maxDimensionPx.toFloat() / maxEdge.toFloat())
+                val targetBitmap = if (scale < 0.99f) {
+                    val targetW = (rawBitmap.width * scale).roundToInt().coerceAtLeast(1)
+                    val targetH = (rawBitmap.height * scale).roundToInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(rawBitmap, targetW, targetH, true).also {
+                        scaledBitmap = it
+                    }
+                } else {
+                    rawBitmap
+                }
+                val stream = ByteArrayOutputStream(48 * 1024)
+                val compressed = targetBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(45, 92), stream)
+                if (!compressed) {
+                    return@withContext null to "Failed to encode screen image."
+                }
+                Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP) to null
+            } catch (t: Throwable) {
+                null to (t.localizedMessage ?: "Failed to encode screen image.")
+            } finally {
+                if (scaledBitmap != null && scaledBitmap !== rawBitmap) {
+                    runCatching { scaledBitmap?.recycle() }
+                }
+                runCatching { rawBitmap.recycle() }
+            }
+        }
     }
 
     fun hasElementMatching(targetText: String?, targetViewId: String?): Boolean {
