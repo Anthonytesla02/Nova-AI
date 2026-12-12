@@ -24,7 +24,32 @@ object InstalledAppsResolver {
         "messages" to listOf("com.google.android.apps.messaging", "com.android.mms"),
         "phone" to listOf("com.google.android.dialer", "com.android.dialer"),
         "contacts" to listOf("com.google.android.contacts", "com.android.contacts"),
-        "files" to listOf("com.google.android.apps.nbu.files", "com.android.documentsui")
+        "files" to listOf("com.google.android.apps.nbu.files", "com.android.documentsui"),
+        "keep" to listOf("com.google.android.keep"),
+        "google keep" to listOf("com.google.android.keep"),
+        "keep notes" to listOf("com.google.android.keep"),
+        "samsung notes" to listOf("com.samsung.android.app.notes"),
+        "notes" to listOf(
+            "com.google.android.keep",
+            "com.samsung.android.app.notes",
+            "com.miui.notes",
+            "com.oneplus.note",
+            "com.coloros.note",
+            "notion.id",
+            "md.obsidian",
+            "com.microsoft.office.onenote",
+            "com.evernote",
+            "com.socialnmobile.dictapps.notepad.color.note",
+            "com.automattic.simplenote",
+            "net.cozic.joplin"
+        ),
+        "onenote" to listOf("com.microsoft.office.onenote"),
+        "notion" to listOf("notion.id"),
+        "obsidian" to listOf("md.obsidian"),
+        "evernote" to listOf("com.evernote"),
+        "colornote" to listOf("com.socialnmobile.dictapps.notepad.color.note"),
+        "simplenote" to listOf("com.automattic.simplenote"),
+        "joplin" to listOf("net.cozic.joplin")
     )
 
     data class ResolvedApp(
@@ -100,5 +125,107 @@ object InstalledAppsResolver {
             }
             pm.getApplicationLabel(appInfo).toString()
         }.getOrNull()
+    }
+
+    data class NotesAppCandidate(
+        val packageName: String,
+        val label: String
+    )
+
+    fun findInstalledNotesApps(context: Context): List<NotesAppCandidate> {
+        val pm = context.packageManager
+        val knownNotePackages = listOf(
+            "com.google.android.keep",
+            "com.samsung.android.app.notes",
+            "notion.id",
+            "md.obsidian",
+            "com.microsoft.office.onenote",
+            "com.evernote",
+            "com.socialnmobile.dictapps.notepad.color.note",
+            "com.automattic.simplenote",
+            "net.cozic.joplin",
+            "com.miui.notes",
+            "com.oneplus.note",
+            "com.coloros.note"
+        )
+        val candidates = mutableListOf<NotesAppCandidate>()
+        for (pkg in knownNotePackages) {
+            if (pm.getLaunchIntentForPackage(pkg) != null) {
+                val label = getAppLabel(pm, pkg) ?: pkg
+                candidates += NotesAppCandidate(packageName = pkg, label = label)
+            }
+        }
+        return candidates
+    }
+
+    fun shareToNotesApp(
+        context: Context,
+        title: String,
+        body: String,
+        preferredAppName: String? = null
+    ): Pair<Boolean, String> {
+        val pm = context.packageManager
+        val targetPackage = preferredAppName?.trim()?.takeIf { it.isNotEmpty() }?.let { query ->
+            val resolved = resolveApp(context, query, null)
+            if (resolved != null && resolved.packageName != context.packageName) {
+                resolved.packageName
+            } else {
+                findInstalledNotesApps(context)
+                    .firstOrNull {
+                        it.label.contains(query, ignoreCase = true) ||
+                            query.contains(it.label, ignoreCase = true)
+                    }?.packageName
+            }
+        } ?: findInstalledNotesApps(context).firstOrNull()?.packageName
+
+        if (targetPackage != null) {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, title)
+                putExtra(Intent.EXTRA_TITLE, title)
+                putExtra(Intent.EXTRA_TEXT, body)
+                `package` = targetPackage
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val canHandleSend = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(sendIntent, PackageManager.ResolveInfoFlags.of(0L)).isNotEmpty()
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(sendIntent, 0).isNotEmpty()
+            }
+            if (canHandleSend) {
+                val launched = runCatching {
+                    context.startActivity(sendIntent)
+                    true
+                }.getOrDefault(false)
+                if (launched) {
+                    val label = getAppLabel(pm, targetPackage) ?: "notes app"
+                    return true to label
+                }
+            }
+        }
+
+        val createNoteIntent = Intent("android.intent.action.CREATE_NOTE").apply {
+            putExtra("android.intent.extra.TITLE", title)
+            putExtra("android.intent.extra.TEXT", body)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val genericSend = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, title)
+            putExtra(Intent.EXTRA_TEXT, body)
+        }
+        val chooser = Intent.createChooser(genericSend, "Save to Notes App").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val launchedFallback = runCatching {
+            context.startActivity(createNoteIntent)
+            true
+        }.recoverCatching {
+            context.startActivity(chooser)
+            true
+        }.getOrDefault(false)
+
+        return launchedFallback to (if (launchedFallback) "Notes app chooser" else "No notes app available")
     }
 }

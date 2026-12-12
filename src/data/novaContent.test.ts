@@ -50,7 +50,7 @@ test('validateEarlyAccessEmail rejects empty/malformed emails and accepts valid 
 });
 
 test('APP_CHAPTERS include internal workings, Kotlin snippets, and verbatim Groq prompts', () => {
-  assert.equal(APP_CHAPTERS.length, 6);
+  assert.equal(APP_CHAPTERS.length, 8);
   for (const ch of APP_CHAPTERS) {
     assert.ok(ch.howItWorks.trim().length > 40, `Expected detailed howItWorks in ${ch.id}`);
     assert.ok(ch.codeSnippet.filename.length > 0, `Missing snippet filename in ${ch.id}`);
@@ -59,18 +59,22 @@ test('APP_CHAPTERS include internal workings, Kotlin snippets, and verbatim Groq
   assert.ok(VERBATIM_PROMPTS.mainSystemPrompt.includes('<nova_plan>'));
   assert.ok(VERBATIM_PROMPTS.mainSystemPrompt.includes('<nova_memory>'));
   assert.ok(VERBATIM_PROMPTS.mainSystemPrompt.includes('<nova_action>'));
+  assert.ok(VERBATIM_PROMPTS.mainSystemPrompt.includes('CHECK_WEATHER'));
+  assert.ok(VERBATIM_PROMPTS.mainSystemPrompt.includes('MANAGE_NOTES_TASKS'));
   assert.ok(VERBATIM_PROMPTS.organizeSummaryPrompt.includes('synthesis engine'));
   assert.ok(VERBATIM_PROMPTS.adaptUiStepPrompt.includes('recovery AutomationStep'));
   assert.ok(VERBATIM_PROMPTS.demoSynthesisPrompt.includes('Demonstration Mode'));
 });
 
-test('buildFullGuideMarkdown compiles all chapters, snippets, prompts, and Room v3 schema', () => {
+test('buildFullGuideMarkdown compiles all chapters, snippets, prompts, and Room v4 schema', () => {
   const md = buildFullGuideMarkdown();
   assert.ok(md.includes('com.nova.assistant'));
   assert.ok(md.includes('<nova_plan>'));
   assert.ok(md.includes(VERBATIM_PROMPTS.organizeSummaryPrompt));
   assert.ok(md.includes(VERBATIM_PROMPTS.adaptUiStepPrompt));
   assert.ok(md.includes('contextual_memories'));
+  assert.ok(md.includes('notes_tasks'));
+  assert.ok(md.includes('Room DB v4'));
   for (const ch of APP_CHAPTERS) {
     assert.ok(md.includes(ch.title), `Missing chapter ${ch.title}`);
     assert.ok(md.includes(ch.codeSnippet.filename), `Missing snippet ${ch.codeSnippet.filename}`);

@@ -137,3 +137,39 @@ interface MemoryDao {
     @Query("DELETE FROM contextual_memories")
     suspend fun clearAllMemories()
 }
+
+@Dao
+interface NoteTaskDao {
+    @Query("SELECT * FROM notes_tasks ORDER BY isCompleted ASC, position ASC, createdAt ASC")
+    fun observeAll(): Flow<List<NoteTaskEntity>>
+
+    @Query("SELECT * FROM notes_tasks ORDER BY isCompleted ASC, position ASC, createdAt ASC")
+    suspend fun getAllSnapshot(): List<NoteTaskEntity>
+
+    @Query("SELECT * FROM notes_tasks WHERE entryType = 'TASK' AND isCompleted = 0 ORDER BY position ASC, createdAt ASC")
+    suspend fun getActiveTasksOrdered(): List<NoteTaskEntity>
+
+    @Query("SELECT COALESCE(MAX(position), 0) FROM notes_tasks WHERE entryType = 'TASK' AND isCompleted = 0")
+    suspend fun getMaxActiveTaskPosition(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entry: NoteTaskEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(entries: List<NoteTaskEntity>): List<Long>
+
+    @Update
+    suspend fun update(entry: NoteTaskEntity)
+
+    @Update
+    suspend fun updateAll(entries: List<NoteTaskEntity>)
+
+    @Query("UPDATE notes_tasks SET isCompleted = :completed, completedAt = :completedAt, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun setCompleted(id: Long, completed: Boolean, completedAt: Long?, updatedAt: Long)
+
+    @Query("DELETE FROM notes_tasks WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM notes_tasks WHERE entryType = 'TASK' AND isCompleted = 1")
+    suspend fun clearCompletedTasks()
+}

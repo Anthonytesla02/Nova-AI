@@ -10,6 +10,7 @@ import com.nova.assistant.ai.WebResearchTool
 import com.nova.assistant.data.local.NovaDatabase
 import com.nova.assistant.data.preferences.SecureKeyStore
 import com.nova.assistant.data.preferences.SettingsRepository
+import com.nova.assistant.location.LocationWeatherService
 import com.nova.assistant.util.NetworkMonitor
 import com.nova.assistant.voice.NovaSpeechRecognizer
 import com.nova.assistant.voice.NovaTextToSpeech
@@ -33,6 +34,7 @@ class NovaApplication : Application() {
         val automationExecutor = AutomationExecutor(this)
         val demonstrationRecorder = DemonstrationRecorder(this)
         val workflowEngine = WorkflowEngine(this)
+        val locationWeatherService = LocationWeatherService(this)
 
         NovaAccessibilityService.demonstrationRecorder = demonstrationRecorder
 
@@ -48,7 +50,8 @@ class NovaApplication : Application() {
             webResearchTool = webResearchTool,
             automationExecutor = automationExecutor,
             demonstrationRecorder = demonstrationRecorder,
-            workflowEngine = workflowEngine
+            workflowEngine = workflowEngine,
+            locationWeatherService = locationWeatherService
         )
 
         NovaAccessibilityService.onScreenInteractionCue = { cue ->

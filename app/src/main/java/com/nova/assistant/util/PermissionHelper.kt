@@ -21,7 +21,8 @@ object PermissionHelper {
             microphoneGranted = isMicrophoneGranted(context),
             overlayGranted = isOverlayGranted(context),
             accessibilityEnabled = isAccessibilityServiceEnabled(context),
-            notificationsGranted = isNotificationsGranted(context)
+            notificationsGranted = isNotificationsGranted(context),
+            locationGranted = isLocationGranted(context)
         )
     }
 
@@ -30,6 +31,18 @@ object PermissionHelper {
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun isLocationGranted(context: Context): Boolean {
+        val coarse = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val fine = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        return coarse || fine
     }
 
     fun isOverlayGranted(context: Context): Boolean {

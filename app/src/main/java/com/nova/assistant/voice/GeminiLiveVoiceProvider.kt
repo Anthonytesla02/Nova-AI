@@ -56,7 +56,9 @@ data class LiveScreenVisionResult(
 class GeminiLiveVoiceProvider(
     context: Context,
     private val onExecuteDeviceCommand: suspend (String) -> String,
-    private val onInspectUserScreen: (suspend (String) -> LiveScreenVisionResult)? = null
+    private val onInspectUserScreen: (suspend (String) -> LiveScreenVisionResult)? = null,
+    private val onCheckWeather: (suspend (location: String?, timeframe: String?) -> String)? = null,
+    private val onManageNotesTasks: (suspend (Map<String, String>) -> String)? = null
 ) {
     private val liveExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         if (!endedExplicitly) {
@@ -762,6 +764,42 @@ class GeminiLiveVoiceProvider(
                                             callId = call.id,
                                             name = call.name,
                                             resultMessage = vision.toolResponseText
+                                        )
+                                    )
+                                }
+
+                                call.name == GeminiLiveProtocol.TOOL_CHECK_WEATHER -> {
+                                    val weatherReply = runCatching {
+                                        onCheckWeather?.invoke(
+                                            call.arguments["location"],
+                                            call.arguments["timeframe"]
+                                        ) ?: "Local weather lookup is unavailable right now."
+                                    }.getOrElse { err ->
+                                        "Couldn't check the weather right now: ${err.localizedMessage ?: "unknown error"}"
+                                    }
+                                    appendSystemNotice("Checked weather")
+                                    webSocket.send(
+                                        GeminiLiveProtocol.buildToolResponseFrame(
+                                            callId = call.id,
+                                            name = call.name,
+                                            resultMessage = weatherReply
+                                        )
+                                    )
+                                }
+
+                                call.name == GeminiLiveProtocol.TOOL_MANAGE_NOTES_TASKS -> {
+                                    val notesReply = runCatching {
+                                        onManageNotesTasks?.invoke(call.arguments)
+                                            ?: "Notes and tasks manager is unavailable right now."
+                                    }.getOrElse { err ->
+                                        "Couldn't update tasks right now: ${err.localizedMessage ?: "unknown error"}"
+                                    }
+                                    appendSystemNotice(notesReply.take(72))
+                                    webSocket.send(
+                                        GeminiLiveProtocol.buildToolResponseFrame(
+                                            callId = call.id,
+                                            name = call.name,
+                                            resultMessage = notesReply
                                         )
                                     )
                                 }

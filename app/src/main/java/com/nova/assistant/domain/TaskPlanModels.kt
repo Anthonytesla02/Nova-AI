@@ -10,7 +10,9 @@ enum class TaskStageType {
     PREPARE_EMAIL,
     UI_AUTOMATION,
     READ_SCREEN,
-    SAVE_MEMORY
+    SAVE_MEMORY,
+    CHECK_WEATHER,
+    MANAGE_NOTES_TASKS
 }
 
 @Serializable
@@ -29,6 +31,14 @@ data class TaskStage(
     val memoryCategory: String? = null,
     val memoryTitle: String? = null,
     val memoryContent: String? = null,
+    val weatherLocation: String? = null,
+    val weatherTimeframe: String? = null,
+    val notesAction: String? = null,
+    val noteItems: List<String> = emptyList(),
+    val noteTitle: String? = null,
+    val noteContent: String? = null,
+    val noteIndex: Int? = null,
+    val noteAppName: String? = null,
     val requiresApproval: Boolean = false
 )
 

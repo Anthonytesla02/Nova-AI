@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.RecordVoiceOver
@@ -95,6 +96,7 @@ fun SettingsAndPermissionsScreen(
     coordinator: NovaCoordinator,
     onRequestMicrophone: () -> Unit,
     onRequestNotifications: () -> Unit,
+    onRequestLocation: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -250,6 +252,23 @@ fun SettingsAndPermissionsScreen(
                 onAction = {
                     if (!permissions.notificationsGranted) {
                         onRequestNotifications()
+                    }
+                }
+            )
+        }
+
+        item {
+            PermissionCard(
+                icon = Icons.Default.LocationOn,
+                title = "Location Access (Local Weather)",
+                description = "Only checked on-demand when you ask Nova about current or upcoming weather in your area — zero background GPS polling.",
+                granted = permissions.locationGranted,
+                actionLabel = if (permissions.locationGranted) "Granted" else "Allow Location",
+                onAction = {
+                    if (permissions.locationGranted) {
+                        context.startActivity(PermissionHelper.buildAppDetailsIntent(context))
+                    } else {
+                        onRequestLocation()
                     }
                 }
             )

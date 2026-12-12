@@ -14,9 +14,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TaskHistoryEntity::class,
         SkillEntity::class,
         SkillExecutionLogEntity::class,
-        MemoryEntity::class
+        MemoryEntity::class,
+        NoteTaskEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 abstract class NovaDatabase : RoomDatabase() {
@@ -26,6 +27,7 @@ abstract class NovaDatabase : RoomDatabase() {
     abstract fun skillDao(): SkillDao
     abstract fun skillExecutionLogDao(): SkillExecutionLogDao
     abstract fun memoryDao(): MemoryDao
+    abstract fun noteTaskDao(): NoteTaskDao
 
     companion object {
         @Volatile
@@ -100,6 +102,34 @@ abstract class NovaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `notes_tasks` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `entryType` TEXT NOT NULL DEFAULT 'TASK',
+                        `title` TEXT NOT NULL,
+                        `content` TEXT NOT NULL DEFAULT '',
+                        `category` TEXT NOT NULL DEFAULT 'General',
+                        `position` INTEGER NOT NULL DEFAULT 1,
+                        `isCompleted` INTEGER NOT NULL DEFAULT 0,
+                        `dueHint` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `completedAt` INTEGER
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_notes_tasks_entryType` ON `notes_tasks` (`entryType`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_notes_tasks_isCompleted_position` ON `notes_tasks` (`isCompleted`, `position`)"
+                )
+            }
+        }
+
         fun getInstance(context: Context): NovaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -107,7 +137,7 @@ abstract class NovaDatabase : RoomDatabase() {
                     NovaDatabase::class.java,
                     "nova_assistant.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }

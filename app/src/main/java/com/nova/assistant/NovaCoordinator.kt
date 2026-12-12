@@ -7,6 +7,7 @@ import androidx.compose.ui.geometry.Offset
 import com.nova.assistant.accessibility.AssistanceResolution
 import com.nova.assistant.accessibility.AutomationExecutor
 import com.nova.assistant.accessibility.DemonstrationRecorder
+import com.nova.assistant.accessibility.InstalledAppsResolver
 import com.nova.assistant.accessibility.NovaAccessibilityService
 import com.nova.assistant.accessibility.WorkflowEngine
 import com.nova.assistant.ai.GroqClient
@@ -15,6 +16,7 @@ import com.nova.assistant.ai.WebResearchTool
 import com.nova.assistant.data.local.ConversationEntity
 import com.nova.assistant.data.local.MemoryEntity
 import com.nova.assistant.data.local.MessageEntity
+import com.nova.assistant.data.local.NoteTaskEntity
 import com.nova.assistant.data.local.NovaDatabase
 import com.nova.assistant.data.local.SkillEntity
 import com.nova.assistant.data.local.SkillExecutionLogEntity
@@ -29,11 +31,14 @@ import com.nova.assistant.domain.AvatarCueType
 import com.nova.assistant.domain.AvatarScreenCue
 import com.nova.assistant.domain.DemonstratedInteraction
 import com.nova.assistant.domain.DemonstrationRecordingState
+import com.nova.assistant.domain.DirectNotesCommand
 import com.nova.assistant.domain.LiveWorkflowProgress
 import com.nova.assistant.domain.MemoryCategory
 import com.nova.assistant.domain.MemoryContextBuilder
 import com.nova.assistant.domain.MemorySignal
 import com.nova.assistant.domain.MessageRole
+import com.nova.assistant.domain.NoteTaskType
+import com.nova.assistant.domain.NotesTasksHelper
 import com.nova.assistant.domain.NovaAvatarState
 import com.nova.assistant.domain.OfflineCommandRouter
 import com.nova.assistant.domain.OfflineSpeechStatus
@@ -51,6 +56,8 @@ import com.nova.assistant.domain.WorkflowDefinition
 import com.nova.assistant.domain.WorkflowExecutionState
 import com.nova.assistant.domain.WorkflowSerializer
 import com.nova.assistant.domain.WorkflowStep
+import com.nova.assistant.location.LocationWeatherService
+import com.nova.assistant.location.WeatherLookupResult
 import com.nova.assistant.util.NetworkMonitor
 import com.nova.assistant.util.PermissionHelper
 import com.nova.assistant.domain.LiveAudioOutputMode
@@ -100,7 +107,8 @@ class NovaCoordinator(
     private val webResearchTool: WebResearchTool = WebResearchTool(),
     private val automationExecutor: AutomationExecutor,
     val demonstrationRecorder: DemonstrationRecorder,
-    val workflowEngine: WorkflowEngine
+    val workflowEngine: WorkflowEngine,
+    private val locationWeatherService: LocationWeatherService = LocationWeatherService(context)
 ) {
     private val coordinatorExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         _isThinking.value = false
@@ -118,6 +126,12 @@ class NovaCoordinator(
             },
             onInspectUserScreen = { question ->
                 inspectUserScreenForLive(question)
+            },
+            onCheckWeather = { location, timeframe ->
+                checkWeatherForConversation(location, timeframe)
+            },
+            onManageNotesTasks = { args ->
+                handleManageNotesTasksArgs(args)
             }
         )
     }
@@ -128,6 +142,7 @@ class NovaCoordinator(
     private val skillDao = database.skillDao()
     private val skillExecutionLogDao = database.skillExecutionLogDao()
     private val memoryDao = database.memoryDao()
+    private val noteTaskDao = database.noteTaskDao()
 
     private val _activeConversationId = MutableStateFlow(-1L)
     val activeConversationId: StateFlow<Long> = _activeConversationId.asStateFlow()
@@ -293,6 +308,13 @@ class NovaCoordinator(
 
     val memories: StateFlow<List<MemoryEntity>> =
         memoryDao.observeAllMemories().stateIn(
+            scope = scope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = emptyList()
+        )
+
+    val notesAndTasks: StateFlow<List<NoteTaskEntity>> =
+        noteTaskDao.observeAll().stateIn(
             scope = scope,
             started = SharingStarted.WhileSubscribed(5_000L),
             initialValue = emptyList()
@@ -1089,6 +1111,23 @@ class NovaCoordinator(
                     return@launch
                 }
 
+                val directNotesCmd = if (!looksLikeMultiStepPlanRequest(text)) {
+                    NotesTasksHelper.parseDirectCommand(text)
+                } else {
+                    null
+                }
+                if (directNotesCmd != null) {
+                    val replyText = executeDirectNotesCommand(directNotesCmd)
+                    recordAssistantReply(
+                        conversationId = convId,
+                        text = replyText,
+                        isOffline = !online,
+                        actionSummary = "Tasks & Notes"
+                    )
+                    speakIfEnabled(replyText, currentSettings)
+                    return@launch
+                }
+
                 if (!online) {
                     handleOfflineTurn(convId, text, currentSettings)
                     return@launch
@@ -1545,11 +1584,356 @@ class NovaCoordinator(
         val allMemories = memoryDao.getAllMemoriesSnapshot()
         val allSkills = skillDao.getAllSkillsSnapshot()
         val recentTasks = taskHistoryDao.observeRecentTasks().first()
+        val allNotesTasks = noteTaskDao.getAllSnapshot()
         return MemoryContextBuilder.formatMemoryPromptContext(
             memories = allMemories,
             skills = allSkills,
-            recentTasks = recentTasks
+            recentTasks = recentTasks,
+            notesTasks = allNotesTasks
         )
+    }
+
+    // --- Location & Weather + Notes & Ordered Tasks ---
+
+    suspend fun checkWeatherForConversation(
+        explicitLocation: String?,
+        timeframeHint: String?
+    ): String {
+        refreshPermissions()
+        return when (val result = locationWeatherService.getWeather(explicitLocation, timeframeHint)) {
+            is WeatherLookupResult.Success -> result.spokenSummary
+            is WeatherLookupResult.PermissionNeeded -> result.message
+            is WeatherLookupResult.Error -> result.message
+        }
+    }
+
+    fun addTasksBatch(
+        items: List<String>,
+        category: String = "General",
+        dueHint: String? = null
+    ) {
+        val cleanItems = items.map { it.trim() }.filter { it.isNotEmpty() }.distinctBy { it.lowercase() }
+        if (cleanItems.isEmpty()) return
+        scope.launch {
+            insertTasksBatchInternal(cleanItems, category, dueHint)
+        }
+    }
+
+    fun addOrUpdateNoteTask(
+        existingId: Long?,
+        entryType: NoteTaskType,
+        title: String,
+        content: String,
+        category: String = "General",
+        dueHint: String? = null
+    ) {
+        val cleanTitle = title.trim()
+        val cleanContent = content.trim()
+        if (cleanTitle.isEmpty() && cleanContent.isEmpty()) return
+
+        scope.launch {
+            val now = System.currentTimeMillis()
+            if (existingId != null && existingId > 0L) {
+                val existing = noteTaskDao.getAllSnapshot().firstOrNull { it.id == existingId }
+                if (existing != null) {
+                    noteTaskDao.update(
+                        existing.copy(
+                            entryType = entryType.name,
+                            title = cleanTitle.ifEmpty { cleanContent.take(48) },
+                            content = cleanContent,
+                            category = category.trim().ifEmpty { "General" },
+                            dueHint = dueHint?.trim()?.ifEmpty { null },
+                            updatedAt = now
+                        )
+                    )
+                    return@launch
+                }
+            }
+
+            if (entryType == NoteTaskType.TASK) {
+                val nextPos = noteTaskDao.getMaxActiveTaskPosition() + 1
+                noteTaskDao.insert(
+                    NoteTaskEntity(
+                        entryType = NoteTaskType.TASK.name,
+                        title = cleanTitle.ifEmpty { cleanContent.take(64) },
+                        content = cleanContent,
+                        category = category.trim().ifEmpty { "General" },
+                        position = nextPos,
+                        isCompleted = false,
+                        dueHint = dueHint?.trim()?.ifEmpty { null },
+                        createdAt = now,
+                        updatedAt = now
+                    )
+                )
+            } else {
+                noteTaskDao.insert(
+                    NoteTaskEntity(
+                        entryType = NoteTaskType.NOTE.name,
+                        title = cleanTitle.ifEmpty { cleanContent.take(48) },
+                        content = cleanContent.ifEmpty { cleanTitle },
+                        category = category.trim().ifEmpty { "Notes" },
+                        position = 0,
+                        isCompleted = false,
+                        dueHint = null,
+                        createdAt = now,
+                        updatedAt = now
+                    )
+                )
+            }
+        }
+    }
+
+    fun toggleTaskCompleted(id: Long, completed: Boolean) {
+        scope.launch {
+            val now = System.currentTimeMillis()
+            noteTaskDao.setCompleted(
+                id = id,
+                completed = completed,
+                completedAt = if (completed) now else null,
+                updatedAt = now
+            )
+            resequenceActiveTasks()
+        }
+    }
+
+    fun deleteNoteTask(id: Long) {
+        scope.launch {
+            noteTaskDao.deleteById(id)
+            resequenceActiveTasks()
+        }
+    }
+
+    fun clearCompletedTasks() {
+        scope.launch {
+            noteTaskDao.clearCompletedTasks()
+            resequenceActiveTasks()
+        }
+    }
+
+    fun getInstalledNotesApps(): List<InstalledAppsResolver.NotesAppCandidate> {
+        return InstalledAppsResolver.findInstalledNotesApps(context)
+    }
+
+    fun shareTasksOrNoteToExternalApp(
+        appName: String? = null,
+        noteId: Long? = null
+    ): String {
+        val snapshot = notesAndTasks.value
+        val (title, body) = if (noteId != null) {
+            val targetNote = snapshot.firstOrNull { it.id == noteId }
+            if (targetNote != null) {
+                targetNote.title to targetNote.content.ifBlank { targetNote.title }
+            } else {
+                "Nova Notes & Tasks" to buildExportText(snapshot)
+            }
+        } else {
+            "Nova Tasks & Notes" to buildExportText(snapshot)
+        }
+        val (launched, label) = InstalledAppsResolver.shareToNotesApp(
+            context = context,
+            title = title,
+            body = body,
+            preferredAppName = appName
+        )
+        return if (launched) {
+            "Sent to $label."
+        } else {
+            "Couldn't find an external notes app installed to open."
+        }
+    }
+
+    private fun buildExportText(entries: List<NoteTaskEntity>): String {
+        val tasks = NotesTasksHelper.activeTasksOrdered(entries)
+        val notes = NotesTasksHelper.allNotesOrdered(entries)
+        return buildString {
+            if (tasks.isNotEmpty()) {
+                append("Tasks:\n")
+                tasks.forEachIndexed { idx, task ->
+                    append("${idx + 1}. ${task.title}")
+                    task.dueHint?.takeIf { it.isNotBlank() }?.let { append(" ($it)") }
+                    append('\n')
+                }
+            }
+            if (notes.isNotEmpty()) {
+                if (isNotEmpty()) append('\n')
+                append("Notes:\n")
+                notes.forEach { note ->
+                    append("- ${note.title}: ${note.content}\n")
+                }
+            }
+        }.trim().ifEmpty { "No tasks or notes yet." }
+    }
+
+    private suspend fun insertTasksBatchInternal(
+        items: List<String>,
+        category: String = "General",
+        dueHint: String? = null
+    ): Int {
+        val existingActive = noteTaskDao.getActiveTasksOrdered()
+        val existingTitles = existingActive.map { it.title.trim().lowercase() }.toSet()
+        var nextPos = (existingActive.maxOfOrNull { it.position } ?: 0) + 1
+        val now = System.currentTimeMillis()
+        val toInsert = mutableListOf<NoteTaskEntity>()
+
+        for (rawItem in items) {
+            val clean = rawItem.trim()
+            if (clean.isEmpty() || clean.lowercase() in existingTitles) continue
+            toInsert += NoteTaskEntity(
+                entryType = NoteTaskType.TASK.name,
+                title = clean,
+                content = "",
+                category = category,
+                position = nextPos++,
+                isCompleted = false,
+                dueHint = dueHint?.trim()?.ifEmpty { null },
+                createdAt = now,
+                updatedAt = now
+            )
+        }
+        if (toInsert.isNotEmpty()) {
+            noteTaskDao.insertAll(toInsert)
+        }
+        return toInsert.size
+    }
+
+    private suspend fun resequenceActiveTasks() {
+        val active = noteTaskDao.getActiveTasksOrdered()
+        val now = System.currentTimeMillis()
+        val changed = active.mapIndexedNotNull { idx, task ->
+            val desiredPos = idx + 1
+            if (task.position != desiredPos) {
+                task.copy(position = desiredPos, updatedAt = now)
+            } else {
+                null
+            }
+        }
+        if (changed.isNotEmpty()) {
+            noteTaskDao.updateAll(changed)
+        }
+    }
+
+    private suspend fun executeDirectNotesCommand(cmd: DirectNotesCommand): String {
+        val snapshot = noteTaskDao.getAllSnapshot()
+        return when (cmd) {
+            is DirectNotesCommand.GetTaskByIndex ->
+                NotesTasksHelper.formatSingleTaskReply(snapshot, cmd.oneBasedOrLast)
+            is DirectNotesCommand.ListActiveTasks ->
+                NotesTasksHelper.formatTaskListForVoice(snapshot)
+            is DirectNotesCommand.ListNotes ->
+                NotesTasksHelper.formatNotesListForVoice(snapshot)
+            is DirectNotesCommand.AddTasks -> {
+                val added = insertTasksBatchInternal(cmd.items)
+                val updated = noteTaskDao.getAllSnapshot()
+                if (added == 0) {
+                    "Those tasks are already on your list. ${NotesTasksHelper.formatTaskListForVoice(updated)}"
+                } else {
+                    val activeCount = NotesTasksHelper.activeTasksOrdered(updated).size
+                    "Added $added task${if (added == 1) "" else "s"}: ${cmd.items.joinToString(", ")}. You now have $activeCount active task${if (activeCount == 1) "" else "s"}."
+                }
+            }
+            is DirectNotesCommand.SaveNote -> {
+                val now = System.currentTimeMillis()
+                noteTaskDao.insert(
+                    NoteTaskEntity(
+                        entryType = NoteTaskType.NOTE.name,
+                        title = cmd.title,
+                        content = cmd.content,
+                        category = "Notes",
+                        position = 0,
+                        isCompleted = false,
+                        createdAt = now,
+                        updatedAt = now
+                    )
+                )
+                "Saved note \"${cmd.title}\"."
+            }
+            is DirectNotesCommand.CompleteTask -> {
+                val target = NotesTasksHelper.resolveTaskByIndexOrQuery(snapshot, cmd.index, cmd.query)
+                if (target == null) {
+                    "I couldn't find that task. ${NotesTasksHelper.formatTaskListForVoice(snapshot)}"
+                } else {
+                    val now = System.currentTimeMillis()
+                    noteTaskDao.setCompleted(target.id, true, now, now)
+                    resequenceActiveTasks()
+                    "Marked \"${target.title}\" as completed."
+                }
+            }
+            is DirectNotesCommand.DeleteTask -> {
+                val target = NotesTasksHelper.resolveTaskByIndexOrQuery(snapshot, cmd.index, cmd.query)
+                if (target == null) {
+                    "I couldn't find that task to remove. ${NotesTasksHelper.formatTaskListForVoice(snapshot)}"
+                } else {
+                    noteTaskDao.deleteById(target.id)
+                    resequenceActiveTasks()
+                    "Removed task \"${target.title}\"."
+                }
+            }
+            is DirectNotesCommand.ShareToExternalApp -> {
+                val (ok, label) = InstalledAppsResolver.shareToNotesApp(
+                    context = context,
+                    title = "Nova Tasks & Notes",
+                    body = buildExportText(snapshot),
+                    preferredAppName = cmd.appName
+                )
+                if (ok) "Shared your tasks and notes to $label." else "No external notes app was found to handle that share request."
+            }
+        }
+    }
+
+    private suspend fun handleManageNotesTasksArgs(args: Map<String, String>): String {
+        val action = args["action"]?.trim()?.uppercase().orEmpty()
+        val itemsRaw = args["items"].orEmpty()
+        val title = args["title"].orEmpty()
+        val content = args["content"].orEmpty()
+        val index = args["index"]?.toIntOrNull()
+            ?: NotesTasksHelper.parseOrdinalIndex(title.ifBlank { content })
+        val appName = args["appName"]?.takeIf { it.isNotBlank() }
+
+        return when (action) {
+            "ADD_TASKS", "ADD_TASK" -> {
+                val parsedItems = when {
+                    itemsRaw.isNotBlank() -> NotesTasksHelper.splitBatchItems(itemsRaw)
+                    title.isNotBlank() -> NotesTasksHelper.splitBatchItems(title)
+                    content.isNotBlank() -> NotesTasksHelper.splitBatchItems(content)
+                    else -> emptyList()
+                }
+                if (parsedItems.isEmpty()) {
+                    "Tell me which tasks you'd like me to add."
+                } else {
+                    executeDirectNotesCommand(DirectNotesCommand.AddTasks(parsedItems))
+                }
+            }
+            "ADD_NOTE", "SAVE_NOTE", "CREATE_NOTE" -> {
+                val body = content.ifBlank { title }
+                val noteTitle = title.ifBlank { body.take(48) }.ifBlank { "Quick Note" }
+                if (body.isBlank()) {
+                    "What would you like the note to say?"
+                } else {
+                    executeDirectNotesCommand(DirectNotesCommand.SaveNote(noteTitle, body))
+                }
+            }
+            "GET_TASK" -> {
+                val targetIndex = index ?: 1
+                NotesTasksHelper.formatSingleTaskReply(noteTaskDao.getAllSnapshot(), targetIndex)
+            }
+            "LIST_TASKS" -> NotesTasksHelper.formatTaskListForVoice(noteTaskDao.getAllSnapshot())
+            "LIST_NOTES" -> NotesTasksHelper.formatNotesListForVoice(noteTaskDao.getAllSnapshot())
+            "COMPLETE_TASK" -> executeDirectNotesCommand(DirectNotesCommand.CompleteTask(index, title.ifBlank { content }))
+            "DELETE_TASK" -> executeDirectNotesCommand(DirectNotesCommand.DeleteTask(index, title.ifBlank { content }))
+            "SHARE_EXTERNAL", "OPEN_NOTES_APP" -> {
+                val snapshot = noteTaskDao.getAllSnapshot()
+                val body = content.takeIf { it.isNotBlank() } ?: buildExportText(snapshot)
+                val shareTitle = title.takeIf { it.isNotBlank() } ?: "Nova Tasks & Notes"
+                val (ok, label) = InstalledAppsResolver.shareToNotesApp(
+                    context = context,
+                    title = shareTitle,
+                    body = body,
+                    preferredAppName = appName
+                )
+                if (ok) "Opened $label with your note and task items." else "Couldn't open an external notes app on this device."
+            }
+            else -> NotesTasksHelper.formatTaskListForVoice(noteTaskDao.getAllSnapshot())
+        }
     }
 
     private fun looksLikeMultiStepPlanRequest(text: String): Boolean {
@@ -1839,6 +2223,19 @@ class NovaCoordinator(
         text: String,
         currentSettings: NovaSettings
     ) {
+        val directNotesCmd = NotesTasksHelper.parseDirectCommand(text)
+        if (directNotesCmd != null) {
+            val replyText = executeDirectNotesCommand(directNotesCmd)
+            recordAssistantReply(
+                conversationId = convId,
+                text = replyText,
+                isOffline = true,
+                actionSummary = "Tasks & Notes (Offline)"
+            )
+            speakIfEnabled(replyText, currentSettings)
+            return
+        }
+
         val localRoute = OfflineCommandRouter.route(text)
         if (localRoute != null) {
             recordAssistantReply(
@@ -1852,7 +2249,7 @@ class NovaCoordinator(
                 handleAutomationPlan(convId, text, plan, currentSettings)
             }
         } else {
-            val offlineMsg = "You're currently offline. I can still speak locally and run device actions like \"Open Chrome\", \"Scroll down\", or \"Go home\", while conversational AI requires an internet connection."
+            val offlineMsg = "You're currently offline. I can still speak locally, manage your tasks and notes, and run device actions like \"Open Chrome\", \"Scroll down\", or \"Go home\", while conversational AI requires an internet connection."
             recordAssistantReply(convId, offlineMsg, isOffline = true, actionSummary = null)
             speakIfEnabled(offlineMsg, currentSettings)
         }
@@ -1910,6 +2307,7 @@ class NovaCoordinator(
         val total = plan.stages.size
         var completed = 0
         val contextVars = mutableMapOf<String, String>()
+        var directStageAnswer: String? = null
 
         for ((index, stage) in plan.stages.withIndex()) {
             val explanation = stage.explanation.ifBlank { stage.type.name.replace('_', ' ').lowercase() }
@@ -1950,6 +2348,8 @@ class NovaCoordinator(
                 TaskStageType.ORGANIZE_SUMMARY -> {
                     val sourceMaterial = listOfNotNull(
                         contextVars["research_findings"]?.takeIf { it.isNotBlank() },
+                        contextVars["weather_report"]?.takeIf { it.isNotBlank() },
+                        contextVars["notes_result"]?.takeIf { it.isNotBlank() },
                         contextVars["screen_text"]?.takeIf { it.isNotBlank() },
                         contextVars["last_result"]?.takeIf { it.isNotBlank() }
                     ).distinct().joinToString("\n\n---\n\n")
@@ -2005,6 +2405,45 @@ class NovaCoordinator(
                     }
                     contextVars["screen_text"] = screen
                     contextVars["last_result"] = screen
+                    completed++
+                }
+
+                TaskStageType.CHECK_WEATHER -> {
+                    val resolvedLocation = stage.weatherLocation?.let { resolvePlanTemplate(it, contextVars) }
+                    val weatherReply = checkWeatherForConversation(resolvedLocation, stage.weatherTimeframe)
+                    contextVars["weather_report"] = weatherReply
+                    contextVars["last_result"] = weatherReply
+                    directStageAnswer = weatherReply
+                    recordAssistantReply(
+                        conversationId = conversationId,
+                        text = weatherReply,
+                        isOffline = false,
+                        actionSummary = "Local Weather"
+                    )
+                    completed++
+                }
+
+                TaskStageType.MANAGE_NOTES_TASKS -> {
+                    val argMap = buildMap<String, String> {
+                        stage.notesAction?.takeIf { it.isNotBlank() }?.let { put("action", it) }
+                        if (stage.noteItems.isNotEmpty()) {
+                            put("items", stage.noteItems.joinToString("\n") { resolvePlanTemplate(it, contextVars) })
+                        }
+                        stage.noteTitle?.takeIf { it.isNotBlank() }?.let { put("title", resolvePlanTemplate(it, contextVars)) }
+                        stage.noteContent?.takeIf { it.isNotBlank() }?.let { put("content", resolvePlanTemplate(it, contextVars)) }
+                        stage.noteIndex?.let { put("index", it.toString()) }
+                        stage.noteAppName?.takeIf { it.isNotBlank() }?.let { put("appName", it) }
+                    }
+                    val notesReply = handleManageNotesTasksArgs(argMap)
+                    contextVars["notes_result"] = notesReply
+                    contextVars["last_result"] = notesReply
+                    directStageAnswer = notesReply
+                    recordAssistantReply(
+                        conversationId = conversationId,
+                        text = notesReply,
+                        isOffline = !isOnline.value,
+                        actionSummary = "Tasks & Notes"
+                    )
                     completed++
                 }
 
@@ -2145,20 +2584,23 @@ class NovaCoordinator(
             id = taskId,
             status = TaskExecutionStatus.COMPLETED.name,
             stepsExecuted = completed,
-            feedbackMessage = finalMsg
+            feedbackMessage = directStageAnswer ?: finalMsg
         )
-        recordPreviousTaskMemory(plan.summary, contextVars["summary"]?.take(180) ?: finalMsg)
-        messageDao.insertMessage(
-            MessageEntity(
-                conversationId = conversationId,
-                role = MessageRole.SYSTEM.name,
-                content = finalMsg,
-                isOfflineResponse = false,
-                actionSummary = "Plan completed ($completed/$total)",
-                timestamp = System.currentTimeMillis()
+        recordPreviousTaskMemory(plan.summary, (contextVars["summary"] ?: directStageAnswer)?.take(180) ?: finalMsg)
+        val isSingleDirectAnswerStage = total == 1 && directStageAnswer != null
+        if (!isSingleDirectAnswerStage) {
+            messageDao.insertMessage(
+                MessageEntity(
+                    conversationId = conversationId,
+                    role = MessageRole.SYSTEM.name,
+                    content = finalMsg,
+                    isOfflineResponse = false,
+                    actionSummary = "Plan completed ($completed/$total)",
+                    timestamp = System.currentTimeMillis()
+                )
             )
-        )
-        speakIfEnabled(finalMsg, settings)
+        }
+        speakIfEnabled(directStageAnswer ?: finalMsg, settings)
     }
 
     private suspend fun failTaskPlan(

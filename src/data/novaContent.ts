@@ -249,6 +249,48 @@ export const PLAYGROUND_SCENARIOS: PlaygroundScenario[] = [
       },
     ],
   },
+  {
+    id: 'weather-tasks-vision',
+    label: 'Weather & Ordered Tasks',
+    prompt:
+      'What is the weather in my area today, and what is my third task? Also add "buy coffee" to my tasks.',
+    modeLabel: 'Gemini Live / TaskPlan · LocationWeatherService + NotesTasksHelper',
+    memoryReads: ['Active Task #1–#3 (Room v4)', 'Location Permission: Granted'],
+    stages: [
+      {
+        id: 'wt-1',
+        stageType: 'CHECK_WEATHER',
+        title: 'On-Demand Battery-Safe Weather',
+        explanation:
+          'LocationWeatherService reuses a recent <=10 min fix or requests a single 4.5s fix (zero GPS polling) and queries Open-Meteo with a 10-min 1 km cache.',
+        artifactLabel: 'contextVars["weather"]',
+        artifactValue:
+          'In your area, it is 27°C and partly cloudy with a high of 30°C and low of 23°C.',
+        avatarMood: 'THINKING',
+      },
+      {
+        id: 'wt-2',
+        stageType: 'MANAGE_NOTES_TASKS',
+        title: 'Ordered Task Lookup & Batch Add',
+        explanation:
+          'NotesTasksHelper resolves ordinal index #3 from active monotonically numbered tasks in notes_tasks (Room v4) and appends "buy coffee" as #4.',
+        artifactLabel: 'notes_tasks (Room v4)',
+        artifactValue:
+          'Task #3 is "Review slides (Today 5pm)". Added #4: "buy coffee".',
+        avatarMood: 'SPEAKING',
+      },
+      {
+        id: 'wt-3',
+        stageType: 'SHARE_EXTERNAL',
+        title: 'Optional Notes App Sync',
+        explanation:
+          'Supports instant export to Google Keep, Samsung Notes, Notion, Obsidian, or OneNote via Android ACTION_SEND / CREATE_NOTE intents.',
+        artifactLabel: 'InstalledAppsResolver',
+        artifactValue: 'Ready to export ordered checklist to user’s chosen notes app.',
+        avatarMood: 'IDLE',
+      },
+    ],
+  },
 ];
 
 export const MEMORY_LAYERS: MemoryLayerInfo[] = [
@@ -403,6 +445,8 @@ Supported stage types in "stages":
 - RUN_SKILL: {"type":"RUN_SKILL","explanation":"Running saved skill ...","skillName":"Exact Skill Name","parameters":{"key":"value"}}
 - PREPARE_EMAIL: {"type":"PREPARE_EMAIL","explanation":"Preparing email draft for your approval","emailTo":"optional@email.com","emailSubject":"Concise Subject","emailBodyTemplate":"Hi,\\n\\n{{summary}}\\n\\nBest regards,"}
 - READ_SCREEN: {"type":"READ_SCREEN","explanation":"Reading active screen context"}
+- CHECK_WEATHER: {"type":"CHECK_WEATHER","explanation":"Checking local weather","weatherLocation":"optional city or omit for user's current area","weatherTimeframe":"now|today|tomorrow|week"}
+- MANAGE_NOTES_TASKS: {"type":"MANAGE_NOTES_TASKS","explanation":"Updating or reading tasks & notes","notesAction":"ADD_TASKS|ADD_NOTE|GET_TASK|LIST_TASKS|LIST_NOTES|COMPLETE_TASK|DELETE_TASK|SHARE_EXTERNAL","noteItems":["item 1","item 2"],"noteTitle":"optional title","noteContent":"optional content","noteIndex":3,"noteAppName":"optional external notes app like Google Keep"}
 - UI_AUTOMATION: {"type":"UI_AUTOMATION","explanation":"Navigating app interface","uiSteps":[...AutomationStep objects...]}
 - SAVE_MEMORY: {"type":"SAVE_MEMORY","memoryCategory":"USER_PREFERENCE","memoryTitle":"Title","memoryContent":"Fact","explanation":"Saving preference"}
 
@@ -413,7 +457,7 @@ Schema for <nova_plan>:
   "requiresConfirmation": false,
   "stages": [ ... ]
 }
-NOTE: PREPARE_EMAIL automatically presents a full interactive preview & approval prompt before opening the email app or triggering external communication. Always use PREPARE_EMAIL rather than trying to click Send unattended.
+NOTE: PREPARE_EMAIL automatically presents a full interactive preview & approval prompt before opening the email app or triggering external communication. Always use PREPARE_EMAIL rather than trying to click Send unattended. Always use CHECK_WEATHER for weather questions instead of guessing conditions. Use MANAGE_NOTES_TASKS whenever the user wants to add, check, complete, remove, or export tasks/notes (for example "add these to my tasks" or "what is my third task").
 
 === 3. DIRECT SINGLE-APP ANDROID UI AUTOMATION (<nova_action>) ===
 For direct single-app device UI commands (opening an app, Chrome search, scrolling, tapping, reading screen), append <nova_action>...</nova_action>:
@@ -641,8 +685,8 @@ if (last != null &&
   {
     number: '06',
     id: 'security-ci',
-    title: 'Security Model, Room v3 DDL, Unit Tests & Codemagic CI/CD',
-    subtitle: 'AES-256-GCM storage, SQLite schema, 6 JVM suites & APK workflows',
+    title: 'Security Model, Room v4 DDL, Unit Tests & Codemagic CI/CD',
+    subtitle: 'AES-256-GCM storage, SQLite schema, 11 JVM suites & APK workflows',
     modules: [
       'SecureKeyStore.kt',
       'NovaDatabase.kt',
@@ -650,12 +694,12 @@ if (last != null &&
       'app/build.gradle.kts',
     ],
     summary:
-      'User API keys are encrypted on device with AES-256-GCM and optional CI BuildConfig injection. Six Room SQLite tables persist state across explicit MIGRATION_1_2 and MIGRATION_2_3 upgrades, verified by 6 JVM unit test suites in Codemagic.',
+      'User API keys are encrypted on device with AES-256-GCM and optional CI BuildConfig injection. Seven Room SQLite tables persist state across explicit MIGRATION_1_2, MIGRATION_2_3, and MIGRATION_3_4 upgrades, verified by 11 JVM unit test suites in Codemagic.',
     howItWorks:
-      'SecureKeyStore prioritizes the user-encrypted SharedPreferences key over BuildConfig.GROQ_API_KEY injected at build time. codemagic.yaml bootstraps Gradle 8.9 wrapper if missing, injects ANDROID_SDK_ROOT into local.properties, runs testDebugUnitTest, and builds debug/minified release APKs.',
+      'SecureKeyStore prioritizes user-encrypted SharedPreferences keys over BuildConfig injection. codemagic.yaml bootstraps Gradle 8.9 wrapper if missing, verifies Sherpa-ONNX 2.0.4 AAR & KWS assets via SHA-256, runs testDebugUnitTest, and builds debug/minified release APKs.',
     highlights: [
       'MasterKey AES256_GCM + PrefKeyEncryptionScheme AES256_SIV protects stored keys at rest',
-      'Explicit migrations (MIGRATION_1_2 & MIGRATION_2_3) with indexed Room v3 foreign keys',
+      'Explicit migrations (MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4) preserve Room v4 tables & indexes',
       'Reproducible mac_mini_m2 Codemagic workflows for debug APK & R8-shrunk release APK',
     ],
     codeSnippet: {
@@ -668,6 +712,72 @@ EncryptedSharedPreferences.create(
     EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
     EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
 )`,
+    },
+  },
+  {
+    number: '07',
+    id: 'wakeword-live-vision',
+    title: 'Offline "Hey Nova" Wake Word, Gemini Live, Auto-Mute & Screen Vision',
+    subtitle: 'Sherpa-ONNX 2.0.4 standby, Doze self-healing, turn auto-mute & on-command screen eyes',
+    modules: [
+      'WakeWordService.kt',
+      'SherpaOnnxWakeWordEngine.kt',
+      'GeminiLiveVoiceProvider.kt',
+      'LiveTurnAutoMuteController.kt',
+      'LiveVoiceForegroundService.kt',
+    ],
+    summary:
+      'Hands-free offline "Hey Nova" wake-word detection launches Nova’s real-time Gemini Live voice companion & Two-Way Translator, featuring pause-based auto-mute, cross-app foreground persistence, and on-command visual screen inspection.',
+    howItWorks:
+      'WakeWordService runs continuous 16kHz PCM spotting via Sherpa-ONNX (Zipformer GigaSpeech 3.3M int8) with AudioRecordingCallback silence detection, Doze recovery, and synchronous AudioRecord handoff. During Gemini Live calls, LiveTurnAutoMuteController mutes ambient mic traffic 850ms after speech pauses until TurnComplete + playback drain end, while inspect_user_screen captures a fresh JPEG screenshot plus UI hierarchy on demand.',
+    highlights: [
+      '100% offline "Hey Nova" keyword spotting with collision-free mic handoff to Gemini Live',
+      'Two-Way Live Spoken Translator supporting English, Twi (Akan), French, Spanish & 7 more languages',
+      'Turn-based Auto-Mute blocks background noise while Nova replies and unmutes immediately after',
+      'On-command Screen Vision (inspect_user_screen) works seamlessly even while using other apps',
+    ],
+    codeSnippet: {
+      filename: 'app/src/main/java/com/nova/assistant/voice/LiveTurnAutoMuteController.kt',
+      language: 'kotlin',
+      code: `if (nowMs - lastSpeechDetectedAtMs >= pauseSilenceMs) {
+    engageAutoMute(nowMs, fromUserPause = true)
+    return AutoMuteDecision(
+        autoMutedChanged = true,
+        isAutoMuted = true,
+        shouldSendAudioStreamEnd = true
+    )
+}`,
+    },
+  },
+  {
+    number: '08',
+    id: 'weather-notes-tasks',
+    title: 'On-Demand Location Weather, Ordered Tasks & External Notes Apps',
+    subtitle: 'Battery-safe LocationManager + Open-Meteo forecasts, Room v4 notes_tasks & Keep/Notes export',
+    modules: [
+      'LocationWeatherService.kt',
+      'WeatherFormatter.kt',
+      'NotesTasksHelper.kt',
+      'InstalledAppsResolver.kt',
+      'MemoryScreen.kt',
+    ],
+    summary:
+      'Checks current and upcoming weather using zero-polling one-shot location fixes, and manages numbered task lists and notes across Room v4 and external apps like Google Keep, Samsung Notes, Notion, and Obsidian.',
+    howItWorks:
+      'LocationWeatherService reuses recent <=10 min location fixes before requesting a bounded 4.5s one-shot fix and caching Open-Meteo forecasts for 10 minutes on a ~1 km grid. NotesTasksHelper assigns monotonic positions (#1, #2, #3...) in notes_tasks, parses natural commands ("what is my third task?", "add these to my tasks..."), and InstalledAppsResolver.shareToNotesApp exports directly to installed notes apps.',
+    highlights: [
+      'Battery-conscious weather lookups via on-demand LocationManager + Geocoder + Open-Meteo',
+      'Supports voice & chat queries by ordinal ("third task", "last task", "#3") & batch additions',
+      'Two-tab MemoryScreen separates ordered Tasks & Notes checklist from 6 Contextual Memory layers',
+    ],
+    codeSnippet: {
+      filename: 'app/src/main/java/com/nova/assistant/location/LocationWeatherService.kt',
+      language: 'kotlin',
+      code: `val fresh = requestSingleLocationFix(lm, activeProvider)
+if (fresh != null) return fresh
+return providerPriority
+    .mapNotNull { provider -> runCatching { lm.getLastKnownLocation(provider) }.getOrNull() }
+    .maxByOrNull { it.time }`,
     },
   },
 ];
@@ -715,19 +825,20 @@ ${ch.codeSnippet.code}
 
   return `# Nova — Complete Engineering Reference & End-to-End Application Guide
 
-Package: \`com.nova.assistant\` · Kotlin 2.0.21 + Jetpack Compose · Groq AI · Room DB v3 · Codemagic CI/CD
+Package: \`com.nova.assistant\` · Kotlin 2.0.21 + Jetpack Compose · Groq + Gemini Live + Sherpa-ONNX · Room DB v4 · Codemagic CI/CD
 
 ---
 
 ## High-Level Data Flow
 \`\`\`text
-MainActivity (5 Tabs) / NovaOverlayService (WindowManager)
+MainActivity (5 Tabs + VoiceModeScreen) / NovaOverlayService / WakeWordService ("Hey Nova")
    └──► NovaCoordinator (Single Source of Truth StateFlows)
-          ├── SkillMatcher (Fuzzy Trigger + Inline {{param}} Extraction)
-          ├── OfflineCommandRouter (Zero-Network Regex + SensitiveActionGuard)
-          ├── GroqClient (/models + /chat/completions + 404 Auto-Fallback)
-          ├── WebResearchTool (DDG Instant -> Wikipedia REST -> DDG HTML Lite)
-          └── NovaAccessibilityService (Weighted Node Match + DemonstrationRecorder + WorkflowEngine)
+          ├── NotesTasksHelper & InstalledAppsResolver (Ordered Tasks, Notes & Keep/Notes Export)
+          ├── LocationWeatherService & WeatherFormatter (One-Shot Location + Open-Meteo Cache)
+          ├── GeminiLiveVoiceProvider & LiveTurnAutoMuteController (Live Audio + Screen Vision)
+          ├── SkillMatcher & OfflineCommandRouter (Zero-Network Routing + SensitiveActionGuard)
+          ├── GroqClient & WebResearchTool (/models + 404 Auto-Fallback + DDG/Wikipedia)
+          └── NovaAccessibilityService (Screen Capture JPEG + Weighted Node Match + DemoRecorder)
 \`\`\`
 
 ---
@@ -756,7 +867,7 @@ ${memoryText}
 
 ---
 
-## Room DB v3 Schema & Migrations (\`NovaDatabase.kt\`)
+## Room DB v4 Schema & Migrations (\`NovaDatabase.kt\`)
 
 - **\`conversations\`** (\`id\`, \`title\`, \`createdAt\`, \`updatedAt\`)
 - **\`messages\`** (\`id\`, \`conversationId\` FK CASCADE, \`role\`, \`content\`, \`isOfflineResponse\`, \`actionSummary\`, \`timestamp\`)
@@ -764,6 +875,7 @@ ${memoryText}
 - **\`skills\`** [MIGRATION_1_2] (\`id\`, \`name\`, \`description\`, \`workflowJson\`, \`triggerPhrasesCsv\`, \`isFromDemonstration\`, \`runCount\`, \`lastRunStatus\`, \`lastRunAt\`, \`createdAt\`, \`updatedAt\`)
 - **\`skill_execution_logs\`** [MIGRATION_1_2] (\`id\`, \`skillId\` FK CASCADE, \`skillName\`, \`status\`, \`stepsCompleted\`, \`totalSteps\`, \`parametersUsedJson\`, \`stepLogsJson\`, \`summaryMessage\`, \`startedAt\`, \`finishedAt\`)
 - **\`contextual_memories\`** [MIGRATION_2_3] (\`id\`, \`category\`, \`title\`, \`content\`, \`source\`, \`importance\`, \`usageCount\`, \`createdAt\`, \`updatedAt\`)
+- **\`notes_tasks\`** [MIGRATION_3_4] (\`id\`, \`entryType\`, \`title\`, \`content\`, \`category\`, \`position\`, \`isCompleted\`, \`dueHint\`, \`createdAt\`, \`updatedAt\`, \`completedAt\`)
 
 ---
 

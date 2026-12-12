@@ -12,6 +12,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -37,6 +39,7 @@ import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PanTool
@@ -109,6 +112,7 @@ import kotlinx.coroutines.launch
 fun VoiceModeScreen(
     coordinator: NovaCoordinator,
     onRequestMicrophone: () -> Unit,
+    onRequestLocation: () -> Unit = {},
     onOpenSetup: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
@@ -319,12 +323,13 @@ fun VoiceModeScreen(
             }
         }
 
-        // Slim Quick Status Strip: Auto-Mute on Pause + Screen Vision Status
+        // Slim Quick Status Strip: Auto-Mute on Pause + Screen Vision + Weather Location
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
                 .padding(top = 8.dp)
         ) {
             Surface(
@@ -334,8 +339,7 @@ fun VoiceModeScreen(
                 border = BorderStroke(
                     1.dp,
                     if (settings.voiceAutoMuteOnPause) NovaCyan.copy(alpha = 0.5f) else NovaSurfaceBorder
-                ),
-                modifier = Modifier.weight(1f)
+                )
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -352,8 +356,7 @@ fun VoiceModeScreen(
                         text = if (settings.voiceAutoMuteOnPause) "Auto-mute: ON" else "Auto-mute: OFF",
                         style = MaterialTheme.typography.labelMedium,
                         color = if (settings.voiceAutoMuteOnPause) NovaCyan else NovaTextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        maxLines = 1
                     )
                 }
             }
@@ -371,8 +374,7 @@ fun VoiceModeScreen(
                     border = BorderStroke(
                         1.dp,
                         if (visionReady) NovaEmerald.copy(alpha = 0.5f) else NovaAmber.copy(alpha = 0.5f)
-                    ),
-                    modifier = Modifier.weight(1f)
+                    )
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -389,8 +391,41 @@ fun VoiceModeScreen(
                             text = if (visionReady) "Screen vision ready" else "Enable screen vision",
                             style = MaterialTheme.typography.labelMedium,
                             color = if (visionReady) NovaEmerald else NovaAmber,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                val locReady = permissions.locationGranted
+                Surface(
+                    onClick = {
+                        if (!locReady) {
+                            onRequestLocation()
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (locReady) NovaEmerald.copy(alpha = 0.14f) else NovaSurface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (locReady) NovaEmerald.copy(alpha = 0.5f) else NovaSurfaceBorder
+                    )
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.LocationOn,
+                            contentDescription = null,
+                            tint = if (locReady) NovaEmerald else NovaTextSecondary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (locReady) "Weather ready" else "Allow location",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (locReady) NovaEmerald else NovaTextSecondary,
+                            maxLines = 1
                         )
                     }
                 }

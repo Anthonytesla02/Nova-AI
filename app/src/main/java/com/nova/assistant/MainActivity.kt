@@ -189,6 +189,12 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
         coordinator.refreshPermissions()
     }
 
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        coordinator.refreshPermissions()
+    }
+
     val requestMic = {
         micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
     }
@@ -197,6 +203,15 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+
+    val requestLocation = {
+        locationPermissionLauncher.launch(
+            arrayOf(
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            )
+        )
     }
 
     Scaffold(
@@ -307,6 +322,7 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
                 coordinator = coordinator,
                 onRequestMicrophone = requestMic,
                 onRequestNotifications = requestNotifications,
+                onRequestLocation = requestLocation,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
@@ -322,6 +338,7 @@ private fun NovaRootShell(coordinator: NovaCoordinator) {
         VoiceModeScreen(
             coordinator = coordinator,
             onRequestMicrophone = requestMic,
+            onRequestLocation = requestLocation,
             onOpenSetup = {
                 coordinator.closeVoiceMode()
                 selectedTab = 4

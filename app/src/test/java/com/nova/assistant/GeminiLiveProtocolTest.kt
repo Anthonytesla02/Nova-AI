@@ -32,6 +32,8 @@ class GeminiLiveProtocolTest {
         assertTrue(frame.contains("\"activityHandling\":\"START_OF_ACTIVITY_INTERRUPTS\""))
         assertTrue(frame.contains("trigger_nova_device_command"))
         assertTrue(frame.contains("inspect_user_screen"))
+        assertTrue(frame.contains("check_local_weather"))
+        assertTrue(frame.contains("manage_notes_and_tasks"))
     }
 
     @Test
@@ -46,6 +48,8 @@ class GeminiLiveProtocolTest {
         assertFalse(frame.contains("systemInstruction"))
         assertFalse(frame.contains("trigger_nova_device_command"))
         assertFalse(frame.contains("inspect_user_screen"))
+        assertFalse(frame.contains("check_local_weather"))
+        assertFalse(frame.contains("manage_notes_and_tasks"))
     }
 
     @Test
@@ -103,7 +107,9 @@ class GeminiLiveProtocolTest {
               "toolCall": {
                 "functionCalls": [
                   { "id": "call-7", "name": "trigger_nova_device_command", "args": { "command": "open my saved skills" } },
-                  { "id": "call-8", "name": "inspect_user_screen", "args": { "question": "what am I looking at?" } }
+                  { "id": "call-8", "name": "inspect_user_screen", "args": { "question": "what am I looking at?" } },
+                  { "id": "call-9", "name": "check_local_weather", "args": { "location": "Seattle", "timeframe": "tomorrow" } },
+                  { "id": "call-10", "name": "manage_notes_and_tasks", "args": { "action": "GET_TASK", "index": "3" } }
                 ]
               }
             }
@@ -115,6 +121,12 @@ class GeminiLiveProtocolTest {
         assertEquals("call-8", callReq.calls[1].id)
         assertEquals("inspect_user_screen", callReq.calls[1].name)
         assertEquals("what am I looking at?", callReq.calls[1].commandArgument)
+        assertEquals("check_local_weather", callReq.calls[2].name)
+        assertEquals("Seattle", callReq.calls[2].arguments["location"])
+        assertEquals("tomorrow", callReq.calls[2].arguments["timeframe"])
+        assertEquals("manage_notes_and_tasks", callReq.calls[3].name)
+        assertEquals("GET_TASK", callReq.calls[3].arguments["action"])
+        assertEquals("3", callReq.calls[3].arguments["index"])
     }
 
     @Test

@@ -121,7 +121,7 @@ export function ArchitectureAndGuide({ onOpenFullGuideModal }: ArchitectureAndGu
                 <div className="flex items-center gap-2 text-xs text-slate-400">
                   <span>02. Persistent Brain</span>
                   <span aria-hidden="true">·</span>
-                  <span className="font-mono text-slate-300">Room DB v3</span>
+                  <span className="font-mono text-slate-300">Room DB v4</span>
                 </div>
                 <h3 className="text-xl font-semibold text-white">
                   Six structured memory chambers
@@ -224,8 +224,8 @@ export function ArchitectureAndGuide({ onOpenFullGuideModal }: ArchitectureAndGu
                 Every module, screen, and workflow explained end to end
               </h2>
               <p className="text-base leading-relaxed text-slate-400">
-                Browse the six chapters covering cold-start animation through Codemagic APK release,
-                or inspect the full specification in <span className="font-mono text-slate-300">NOVA_APP_COMPREHENSIVE_GUIDE.md</span>.
+                Browse the eight chapters covering cold-start animation through Wake Word, Live Voice,
+                Weather &amp; Notes, or inspect the full specification in <span className="font-mono text-slate-300">NOVA_APP_COMPREHENSIVE_GUIDE.md</span>.
               </p>
             </div>
 

@@ -1,6 +1,7 @@
 package com.nova.assistant.domain
 
 import com.nova.assistant.data.local.MemoryEntity
+import com.nova.assistant.data.local.NoteTaskEntity
 import com.nova.assistant.data.local.SkillEntity
 import com.nova.assistant.data.local.TaskHistoryEntity
 import kotlinx.serialization.json.Json
@@ -54,9 +55,29 @@ object MemoryContextBuilder {
         memories: List<MemoryEntity>,
         skills: List<SkillEntity>,
         recentTasks: List<TaskHistoryEntity>,
-        maxPerCategory: Int = 5
+        maxPerCategory: Int = 5,
+        notesTasks: List<NoteTaskEntity> = emptyList()
     ): String {
         val sections = mutableListOf<String>()
+
+        val activeTasks = NotesTasksHelper.activeTasksOrdered(notesTasks)
+        val savedNotes = NotesTasksHelper.allNotesOrdered(notesTasks)
+        if (activeTasks.isNotEmpty() || savedNotes.isNotEmpty()) {
+            val lines = mutableListOf<String>()
+            activeTasks.take(12).forEachIndexed { idx, task ->
+                val duePart = task.dueHint?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                lines += "- Task #${idx + 1}: ${task.title}$duePart"
+            }
+            savedNotes.take(5).forEach { note ->
+                val snippet = note.content.take(90)
+                if (snippet.isNotBlank() && !snippet.equals(note.title, ignoreCase = true)) {
+                    lines += "- Note \"${note.title}\": $snippet"
+                } else {
+                    lines += "- Note: ${note.title}"
+                }
+            }
+            sections += "[Active Tasks & Notes]\n${lines.joinToString("\n")}"
+        }
 
         val byCategory = memories.groupBy { MemoryCategory.fromRaw(it.category) }
 

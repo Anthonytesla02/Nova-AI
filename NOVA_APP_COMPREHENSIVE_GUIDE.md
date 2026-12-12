@@ -4,8 +4,9 @@
 > **Version:** `1.0.0` (`versionCode = 1`)  
 > **Platform:** Native Android (`minSdk = 26`, `compileSdk = 35`, `targetSdk = 35`, Java 17)  
 > **Language & UI:** Kotlin `2.0.21` · Jetpack Compose BOM `2024.11.00` · Material 3 Dark Theme  
-> **AI Engine:** Groq Cloud API (`https://api.groq.com/openai/v1/*`) + Deterministic Offline Fallback (`OfflineCommandRouter`, `SkillMatcher`)  
-> **Local Storage:** Room SQLite v3 (`nova_assistant.db`), Jetpack DataStore (`nova_settings`), AES-256-GCM `EncryptedSharedPreferences` (`nova_encrypted_keys`)  
+> **AI & Voice Engines:** Groq Cloud (`openai/gpt-oss-120b`), Gemini Live BiDi WebSocket (`gemini-3.8-live` / `gemini-4-live` / `gemini-4-live-translate`), Sherpa-ONNX 2.0.4 Offline Wake Word (`"Hey Nova"`), Deterministic Offline Routing (`OfflineCommandRouter`, `SkillMatcher`, `NotesTasksHelper`)  
+> **Weather & Location:** Battery-efficient on-demand Android `LocationManager` + `Geocoder` + Open-Meteo Forecast/Geocoding API (`WeatherFormatter`, 10-min grid cache)  
+> **Local Storage:** Room SQLite v4 (`nova_assistant.db`, 7 tables), Jetpack DataStore (`nova_settings`), AES-256-GCM `EncryptedSharedPreferences` (`nova_encrypted_keys`)  
 > **Web Companion:** React + TypeScript + Vite + Tailwind CSS (`src/`)  
 > **CI/CD:** Codemagic (`codemagic.yaml`) + Gradle `8.9`
 
@@ -18,14 +19,14 @@
 3. [Expressive 2.5D Character System, Gaze Math & Floating Overlay Service](#3-expressive-25d-character-system-gaze-math--floating-overlay-service)
 4. [Message Orchestration Pipeline (`NovaCoordinator.submitUserMessage`)](#4-message-orchestration-pipeline-novacoordinatorsubmitusermessage)
 5. [Groq AI Engine, All Verbatim System Prompts & Structured Tag Parsing](#5-groq-ai-engine-all-verbatim-system-prompts--structured-tag-parsing)
-6. [Voice Input, Text-to-Speech & Deterministic Offline Command Router](#6-voice-input-text-to-speech--deterministic-offline-command-router)
+6. [Voice Input, Text-to-Speech, Live Voice, Wake Word, Weather & Notes](#6-voice-input-text-to-speech-live-voice-wake-word-weather--notes)
 7. [Android Accessibility Engine & UI Automation Execution](#7-android-accessibility-engine--ui-automation-execution)
 8. [Phase 2: Demonstration Mode, Coalescing Recorder, Editable Reviews & Workflow Engine](#8-phase-2-demonstration-mode-coalescing-recorder-editable-reviews--workflow-engine)
 9. [Phase 3: 6-Category Contextual Memory System](#9-phase-3-6-category-contextual-memory-system)
 10. [Phase 3: Multi-Stage AI Task Planning, Web Research, Adaptive UI Repair & Approval Gates](#10-phase-3-multi-stage-ai-task-planning-web-research-adaptive-ui-repair--approval-gates)
-11. [All 5 Screens & Modal Dialogs (Compose UI Layer)](#11-all-5-screens--modal-dialogs-compose-ui-layer)
+11. [All 5 Screens, Live Voice Mode & Modal Dialogs (Compose UI Layer)](#11-all-5-screens-live-voice-mode--modal-dialogs-compose-ui-layer)
 12. [Security Model, Permissions & Guardrails](#12-security-model-permissions--guardrails)
-13. [Room v3 Database Schema, DAOs & Migrations](#13-room-v3-database-schema-daos--migrations)
+13. [Room v4 Database Schema, DAOs & Migrations](#13-room-v4-database-schema-daos--migrations)
 14. [Build Configuration, Unit Tests & Codemagic CI/CD](#14-build-configuration-unit-tests--codemagic-cicd)
 15. [Developer Extension Recipes (How to Modify & Extend Nova)](#15-developer-extension-recipes-how-to-modify--extend-nova)
 16. [Complete File Directory](#16-complete-file-directory)
@@ -34,37 +35,37 @@
 
 ## 1. High-Level System Architecture & Data Flow
 
-Nova is architected as a **single-coordinator reactive Android application** paired with two Android system services (`NovaAccessibilityService` and `NovaOverlayService`). Rather than scattering ViewModels across tabs, `NovaApplication` instantiates one process-wide `NovaCoordinator` holding all repositories, hardware engines, and `StateFlow` streams so **the main Compose UI (`MainActivity`) and the system-wide floating overlay (`NovaOverlayService`) stay 100% synchronized in real time**.
+Nova is architected as a **single-coordinator reactive Android application** paired with four Android system services (`NovaAccessibilityService`, `NovaOverlayService`, `WakeWordService`, and `LiveVoiceForegroundService`). Rather than scattering ViewModels across tabs, `NovaApplication` instantiates one process-wide `NovaCoordinator` holding all repositories, hardware engines, and `StateFlow` streams so **the main Compose UI (`MainActivity`), `VoiceModeScreen`, background wake-word standby, and the floating overlay (`NovaOverlayService`) stay 100% synchronized in real time**.
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
 │                                 PROCESS ENTRYPOINT                                     │
 │   NovaApplication.onCreate() builds singletons & injects NovaCoordinator               │
-└───────────────┬─────────────────────────────────────────┬──────────────────────────────┘
-                │                                         │
-                ▼                                         ▼
-┌───────────────────────────────┐         ┌──────────────────────────────────────────────┐
-│     MainActivity (5 Tabs)     │         │       NovaOverlayService (WindowManager)     │
-│  0. AssistantScreen           │         │  • Collapsed: 86dp draggable 2.5D orb        │
-│  1. SkillsScreen              │◄──Flows─┤  • Expanded: 326dp floating chat/mic card    │
-│  2. MemoryScreen              │         │  • VelocityTracker + Decelerate fling        │
-│  3. HistoryScreen             │         └──────────────────────────────────────────────┘
-│  4. SettingsAndPermissions    │                         ▲
-└───────────────┬───────────────┘                         │ AvatarScreenCue
-                │ user actions                            │ (taps, scrolls, inputs)
-                ▼                                         │
-┌─────────────────────────────────────────────────────────┴──────────────────────────────┐
+└───────────────┬───────────────────────────────────┬────────────────────────────────────┘
+                │                                   │
+                ▼                                   ▼
+┌───────────────────────────────┐   ┌────────────────────────────────────────────────────┐
+│  MainActivity (5 Tabs + Live) │   │ Background & System Services                       │
+│  0. AssistantScreen           │   │ • NovaOverlayService (WindowManager orb & chat)    │
+│  1. SkillsScreen              │◄──┤ • WakeWordService (Sherpa-ONNX "Hey Nova" FGS)   │
+│  2. MemoryScreen (Tasks/Mem)  │   │ • LiveVoiceForegroundService (Active mic/vision)   │
+│  3. HistoryScreen             │   │ • NovaAccessibilityService (UI + Screen Capture)   │
+│  4. SettingsAndPermissions    │   └────────────────────────┬───────────────────────────┘
+└───────────────┬───────────────┘                            │ AvatarScreenCue
+                │ user & voice events                        │
+                ▼                                            ▼
+┌────────────────────────────────────────────────────────────────────────────────────────┐
 │                              NovaCoordinator (Orchestrator)                            │
-│  • StateFlows: avatarState, messages, skills, memories, taskHistory, executionProgress │
-│  • Routing order: SkillMatcher -> Offline/Online Check -> GroqClient -> ActionParser   │
+│  • StateFlows: avatarState, messages, notesAndTasks, skills, memories, liveVoiceUi     │
+│  • Routing order: Direct Notes/Tasks -> SkillMatcher -> Offline/Online -> Groq/Live    │
 └──────┬─────────────────────┬───────────────────────┬────────────────────────┬──────────┘
        │                     │                       │                        │
        ▼                     ▼                       ▼                        ▼
 ┌──────────────┐   ┌───────────────────┐   ┌──────────────────┐   ┌──────────────────────┐
-│ GroqClient   │   │  WebResearchTool  │   │ Accessibility    │   │ Persistence & Keys   │
-│ • /models    │   │ • DDG Instant     │   │ • Node Tree      │   │ • Room v3 (6 tables) │
-│ • /chat/comp │   │ • Wikipedia REST  │   │ • DemoRecorder   │   │ • DataStore prefs    │
-│ • 404 retry  │   │ • DDG HTML Lite   │   │ • WorkflowEngine │   │ • AES-256-GCM prefs  │
+│ Cloud AI     │   │ Weather & Web     │   │ Accessibility &  │   │ Persistence & Keys   │
+│ • GroqClient │   │ • LocationWeather │   │   Live Vision    │   │ • Room v4 (7 tables) │
+│ • GeminiLive │   │   (Open-Meteo)    │   │ • Node Tree      │   │ • DataStore prefs    │
+│   BiDi WS    │   │ • WebResearchTool │   │ • Screen JPEG    │   │ • AES-256-GCM prefs  │
 └──────────────┘   └───────────────────┘   └──────────────────┘   └──────────────────────┘
 ```
 
@@ -227,22 +228,23 @@ submitUserMessage(rawText)
   ├── 1. Trim; abort if empty or already _isThinking == true.
   ├── 2. Stop TTS immediately (barge-in interruption).
   ├── 3. Persist USER MessageEntity & auto-title conversation (first 44 chars).
-  ├── 4. Check Saved Skills (SkillMatcher.findBestMatch):
+  ├── 4. Check Direct Ordered Tasks & Notes Intents (NotesTasksHelper.parseDirectCommand):
+  │      IF matched ("what is my third task", "add these to my tasks: ...", "mark task 2 done", "send my tasks to Google Keep")
+  │        ──► executeDirectNotesCommand(...) (instant Room v4 read/write or Intent.ACTION_SEND) -> DONE
+  ├── 5. Check Saved Skills (SkillMatcher.findBestMatch):
   │      IF matched && (hasRunSkillIntent || score >= 85) && !looksLikeMultiStepPlanRequest(text)
   │        ──► Acknowledge + launchSkillWorkflow(skill, extractedParameters) -> DONE
-  ├── 5. Check connectivity (networkMonitor.checkCurrentlyOnline()):
-  │      IF offline ──► OfflineCommandRouter.route(text) -> run local AutomationPlan or explain offline limits -> DONE
-  ├── 6. Retrieve decrypted key (secureKeyStore.getEffectiveGroqApiKey()):
-  │      IF blank ──► try OfflineCommandRouter.route(text); else prompt Setup -> DONE
-  └── 7. Online AI Inference:
-         • Fetch recent 16 messages (excluding current turn just saved), reverse chronologically
-         • Capture live UI snapshot: NovaAccessibilityService.instance?.inspectActiveScreenSummary()
-         • Build memory prompt: MemoryContextBuilder.formatMemoryPromptContext(memories, skills, recentTasks)
-         • Call groqClient.generateReply(...)
-         • If Groq resolved a fallback model != settings.groqModel, auto-persist resolved model
+  ├── 6. Check connectivity (networkMonitor.checkCurrentlyOnline()):
+  │      IF offline ──► NotesTasksHelper / OfflineCommandRouter.route(text) -> DONE
+  ├── 7. Retrieve decrypted key (secureKeyStore.getEffectiveGroqApiKey()):
+  │      IF blank ──► NotesTasksHelper / OfflineCommandRouter.route(text); else prompt Setup -> DONE
+  └── 8. Online AI Inference:
+         • Fetch recent 16 messages, capture live screen via NovaAccessibilityService
+         • Build memory + active ordered task snapshot: MemoryContextBuilder.formatMemoryPromptContext(..., notesTasks)
+         • Call groqClient.generateReply(...) (with 404 model discovery fallback)
          • Persist emitted reply.memorySignals via upsertMemoryInternal(..., source="AUTO")
          • Store & speak reply.spokenAndDisplayText
-         • Execute reply.taskPlan (if present) OR reply.automationPlan (if present)
+         • Execute reply.taskPlan (CHECK_WEATHER, MANAGE_NOTES_TASKS, WEB_RESEARCH, PREPARE_EMAIL, etc.) OR reply.automationPlan
 ```
 
 Notice `looksLikeMultiStepPlanRequest(text)` (`NovaCoordinator.kt:929`): if a prompt contains ≥2 chaining connectors (`" and then "`, `" then "`, `" summarize"`, `" summary"`, `" email"`, `" online"`, `" research"`, `" organize"`, `" draft "`) or `"email"` + (`"online"`/`"search"`/`"summar"`), Nova skips single-skill interception so Groq can compose a full multi-stage `TaskPlan` that may invoke multiple skills *and* web research *and* email drafting.
@@ -290,6 +292,8 @@ Supported stage types in "stages":
 - RUN_SKILL: {"type":"RUN_SKILL","explanation":"Running saved skill ...","skillName":"Exact Skill Name","parameters":{"key":"value"}}
 - PREPARE_EMAIL: {"type":"PREPARE_EMAIL","explanation":"Preparing email draft for your approval","emailTo":"optional@email.com","emailSubject":"Concise Subject","emailBodyTemplate":"Hi,\n\n{{summary}}\n\nBest regards,"}
 - READ_SCREEN: {"type":"READ_SCREEN","explanation":"Reading active screen context"}
+- CHECK_WEATHER: {"type":"CHECK_WEATHER","explanation":"Checking local weather","weatherLocation":"optional city or omit for user's current area","weatherTimeframe":"now|today|tomorrow|week"}
+- MANAGE_NOTES_TASKS: {"type":"MANAGE_NOTES_TASKS","explanation":"Updating or reading tasks & notes","notesAction":"ADD_TASKS|ADD_NOTE|GET_TASK|LIST_TASKS|LIST_NOTES|COMPLETE_TASK|DELETE_TASK|SHARE_EXTERNAL","noteItems":["item 1","item 2"],"noteTitle":"optional title","noteContent":"optional content","noteIndex":3,"noteAppName":"optional external notes app like Google Keep"}
 - UI_AUTOMATION: {"type":"UI_AUTOMATION","explanation":"Navigating app interface","uiSteps":[...AutomationStep objects...]}
 - SAVE_MEMORY: {"type":"SAVE_MEMORY","memoryCategory":"USER_PREFERENCE","memoryTitle":"Title","memoryContent":"Fact","explanation":"Saving preference"}
 
@@ -300,7 +304,7 @@ Schema for <nova_plan>:
   "requiresConfirmation": false,
   "stages": [ ... ]
 }
-NOTE: PREPARE_EMAIL automatically presents a full interactive preview & approval prompt before opening the email app or triggering external communication. Always use PREPARE_EMAIL rather than trying to click Send unattended.
+NOTE: PREPARE_EMAIL automatically presents a full interactive preview & approval prompt before opening the email app or triggering external communication. Always use PREPARE_EMAIL rather than trying to click Send unattended. Always use CHECK_WEATHER for weather questions instead of guessing conditions. Use MANAGE_NOTES_TASKS whenever the user wants to add, check, complete, remove, or export tasks/notes (for example "add these to my tasks" or "what is my third task").
 
 === 3. DIRECT SINGLE-APP ANDROID UI AUTOMATION (<nova_action>) ===
 For direct single-app device UI commands (opening an app, Chrome search, scrolling, tapping, reading screen), append <nova_action>...</nova_action>:
@@ -419,7 +423,7 @@ Raw LLM output can contain any combination of natural dialogue + `<nova_memory>`
 
 ---
 
-## 6. Voice Input, Text-to-Speech & Deterministic Offline Command Router
+## 6. Voice Input, Text-to-Speech, Live Voice, Wake Word, Weather & Notes
 
 ### 6.1 `NovaSpeechRecognizer.kt`
 
@@ -449,6 +453,39 @@ Regex-ordered deterministic local parser running with zero internet or Groq key:
 | `openAppRegex` (`open\|launch\|start <app>`) | `"Open Spotify"` | `OPEN_APP(Spotify, delay=1000ms)` |
 | `searchRegex` (`search [for] <query>`) | `"Search for Compose"` | `FIND_AND_INPUT(Search, query)` → `SUBMIT_SEARCH` |
 | `tapRegex` (`tap\|click\|press <target>`) | `"Tap Settings"` / `"Tap Delete"` | `FIND_AND_CLICK(target)` passed through `SensitiveActionGuard.evaluate` |
+
+### 6.4 Offline `"Hey Nova"` Wake-Word System (`wakeword/*` + `SherpaOnnxWakeWordEngine`)
+
+Continuous, battery-conscious on-device keyword spotting powered by **Sherpa-ONNX `2.0.4`** and the Zipformer GigaSpeech 3.3M int8 model (`app/src/main/assets/kws/`):
+
+- **Keyword Modeling (`WakeWordKeywordEncoder.kt`)**: Formats configurable wake phrases (`Hey Nova` default) with customizable boosting score (`keywordsScore`) and sensitivity threshold (`keywordsThreshold`).
+- **Low-Power Foreground Standby (`WakeWordService.kt`)**: Runs as `foregroundServiceType="microphone"`, streaming 16kHz PCM frames into `SherpaOnnxWakeWordEngine` with an adaptive duty cycle and cooldown debounce (`WakeWordTimeoutController.kt`).
+- **10+ Minute Idle / Doze Resilience**: Monitors `AudioManager.AudioRecordingCallback` (`isClientSilenced`), consecutive zero-PCM frame detection, and `ACTION_SCREEN_ON` / `ACTION_USER_PRESENT` broadcasts to transparently rebuild `AudioRecord` if Android temporarily silences background capture during deep sleep, plus `WakeWordBootGuard` / `START_STICKY` persistence across restarts.
+- **Collision-Free Mic Handoff (`WakeWordManager.kt`)**: Before starting Gemini Live, `WakeWordService` synchronously joins and releases its `AudioRecord` lock so live speech-to-speech acquires clean audio immediately, speaks `"I'm listening"`, and automatically returns to wake-word standby when the conversation ends or times out.
+
+### 6.5 Gemini Live Real-Time Speech-to-Speech, Auto-Mute & On-Command Screen Vision (`voice/*`)
+
+- **BiDi WebSocket Protocol (`GeminiLiveProtocol.kt` & `GeminiLiveVoiceProvider.kt`)**: Streams 16kHz PCM (`AndroidLiveAudioEngine.kt`) to Gemini Live (`gemini-3.8-live`, fallback `gemini-4-live`) and plays 24kHz PCM responses smoothly with `sessionResumption` handles across transient drops.
+- **Two-Way Live Spoken Translator (`LivePromptBuilder.buildTranslatorInstruction`)**: Dedicated zero-friction speech interpreter mode supporting **English, Twi (Akan), French, Spanish, Arabic, Portuguese, German, Italian, Hindi, Chinese, Japanese**, plus `Auto-detect` and dedicated translation models (`gemini-4-live-translate`).
+- **Smart Turn Auto-Mute (`LiveTurnAutoMuteController.kt`)**: After user speech is confirmed (`>= 2` frames above `START_SPEECH_RMS`) and pauses cleanly for `850ms`, the controller immediately mutes upstream mic frames (`autoMuted = true`), sends `audioStreamEnd`, blocks ambient noise/speakerphone bleed while Nova thinks & replies, and unmutes immediately after BOTH `TurnComplete` and audio playback drain finish (with a bounded watchdog timeout so an unacknowledged sound never leaves the mic stuck).
+- **On-Command Screen Vision (`inspect_user_screen` + `LiveVoiceForegroundService.kt`)**: Whenever you ask *"What's on my screen?"*, *"Look at this"*, or *"Read what I'm seeing"* mid-conversation—including while in another app—`NovaAccessibilityService.captureScreenForVision()` (API 30+ `takeScreenshot`) encodes a fresh JPEG bitmap via `GeminiLiveProtocol.buildRealtimeVideoFrame` paired with `inspectActiveScreenSummary(28)` UI nodes directly into the active Gemini Live session.
+
+### 6.6 On-Demand Battery-Efficient Location & Weather (`location/*` + `WeatherFormatter.kt`)
+
+- **Zero Background GPS Polling (`LocationWeatherService.kt`)**: Never runs continuous background location tracking. Only wakes when Nova receives a weather question without a named city:
+  1. Reuses a recent `LocationManager.getLastKnownLocation()` fix (`<= 10 minutes` old) across `FUSED_PROVIDER` (API 31+), `NETWORK_PROVIDER`, `PASSIVE_PROVIDER`, and `GPS_PROVIDER`.
+  2. Otherwise triggers a single bounded one-shot fix (`getCurrentLocation` on API 30+, `requestSingleUpdate` pre-API 30, `4.5s` timeout).
+  3. Reverse-geocodes via Android `Geocoder` (API 33+ async `GeocodeListener` + legacy fallback).
+- **Open-Meteo Weather & Forecast (`WeatherFormatter.kt`)**: Fetches real-time conditions, feels-like temp, wind, next-hour rain probability, and 7-day daily forecasts with automatic locale unit detection (`°F` vs `°C`) and a **10-minute ~1 km grid cache** (`cachedForecast`). Supports spoken reports via Gemini Live tool `check_local_weather` and Groq `<nova_plan>` stage `TaskStageType.CHECK_WEATHER`.
+
+### 6.7 Persistent Ordered Tasks, Notes & External Notes Apps (`NotesTasksHelper.kt` + `InstalledAppsResolver.kt`)
+
+- **Room v4 `notes_tasks` Table (`NoteTaskEntity`, `NoteTaskDao`)**: Stores both ordered checklist tasks (`entryType="TASK"`, monotonic `position = 1, 2, 3...`, `isCompleted`, `dueHint`) and rich notes (`entryType="NOTE"`). Every deletion or completion calls `resequenceActiveTasks()` so *"what is my third task?"* always resolves accurately.
+- **Voice, Live & Direct Commands (`NotesTasksHelper.parseDirectCommand`)**:
+  - Ordinal lookup: *"what is my third task?"*, *"check task #2"*, *"what's my last task?"*
+  - Batch capture: *"add these to my tasks: buy milk, call Sam, and finish slides"* (`splitBatchItems`)
+  - Lifecycle control: *"mark my second task done"*, *"delete task 1"*, *"take a note about..."*, *"list my notes"*
+- **Cross-App Export (`InstalledAppsResolver.findInstalledNotesApps` & `shareToNotesApp`)**: Discovers installed notes apps (**Google Keep, Samsung Notes, Notion, Obsidian, OneNote, Evernote, ColorNote, Simplenote, Joplin**) and exports active tasks or notes directly via `Intent.ACTION_SEND` / `ACTION_CREATE_NOTE`, exposed in voice (`manage_notes_and_tasks` / `MANAGE_NOTES_TASKS`) and on the **Memory -> Tasks & Notes** sub-tab. Also pairs with `inspect_user_screen` to read notes open in another app.
 
 ---
 
@@ -594,15 +631,17 @@ GroqClient.generateReply() emits <nova_plan>:
                                      logs FREQUENT_APP("Email") + PREVIOUS_TASK + COMPLETED
 ```
 
-### 10.2 All 7 `TaskStageType` Handlers (`NovaCoordinator.runTaskPlanStages`)
+### 10.2 All 9 `TaskStageType` Handlers (`NovaCoordinator.runTaskPlanStages`)
 
 1. `WEB_RESEARCH`: Resolves `{{var}}` templates in `stage.query`, calls `webResearchTool.searchOnline(query)`, fails cleanly if 0 readable snippets return, saves numbered snippets to `contextVars["research_findings"]` & `["last_result"]`, and posts a system progress note.
 2. `ORGANIZE_SUMMARY`: Concatenates distinct non-blank `research_findings`, `screen_text`, and `last_result`, calls `groqClient.organizeInformation()` (with `memoryContext`), saves result into `contextVars["summary"]`, `["research_summary"]`, and `["last_result"]`, and emits an `ASSISTANT` chat message containing the organized summary.
 3. `READ_SCREEN`: Calls `NovaAccessibilityService.instance?.inspectActiveScreenSummary(24)` and stores it in `contextVars["screen_text"]` & `["last_result"]`.
-4. `RUN_SKILL`: Fuzzy-matches `stage.skillName` via `SkillMatcher`, merges skill `defaultValue`s with `{{var}}`-resolved `stage.parameters`, and runs `workflowEngine.executeWorkflow(...)`.
-5. `UI_AUTOMATION`: Resolves `{{var}}` inside `step.inputText`, tracks `FREQUENT_APP` telemetry, and invokes `automationExecutor.executePlan(...)` (with scroll + AI adaptive recovery).
-6. `SAVE_MEMORY`: Persists a structured `MemorySignal` resolved from `contextVars["summary"]` or explicit `stage.memoryContent`.
-7. `PREPARE_EMAIL`: Resolves `emailSubject` and `emailBodyTemplate` (automatically appending `{{summary}}` if template omitted the placeholder), transitions task status to `PENDING_CONFIRMATION`, sets `_pendingExternalAction`, speaks notification aloud, and waits for explicit UI approval (`approveAndLaunchEmailDraft()` vs `cancelExternalAction()`).
+4. `CHECK_WEATHER`: Calls `checkWeatherForConversation(stage.weatherLocation, stage.weatherTimeframe)` backed by `LocationWeatherService`, saves the spoken forecast into `contextVars["weather"]` & `["last_result"]`, and emits an `ASSISTANT` message (speaking it aloud).
+5. `MANAGE_NOTES_TASKS`: Routes `ADD_TASKS`, `ADD_NOTE`, `GET_TASK`, `LIST_TASKS`, `LIST_NOTES`, `COMPLETE_TASK`, `DELETE_TASK`, and `SHARE_EXTERNAL` against `NoteTaskDao` and `InstalledAppsResolver.shareToNotesApp()`, saving the outcome to `contextVars["notes_result"]` & `["last_result"]`.
+6. `RUN_SKILL`: Fuzzy-matches `stage.skillName` via `SkillMatcher`, merges skill `defaultValue`s with `{{var}}`-resolved `stage.parameters`, and runs `workflowEngine.executeWorkflow(...)`.
+7. `UI_AUTOMATION`: Resolves `{{var}}` inside `step.inputText`, tracks `FREQUENT_APP` telemetry, and invokes `automationExecutor.executePlan(...)` (with scroll + AI adaptive recovery).
+8. `SAVE_MEMORY`: Persists a structured `MemorySignal` resolved from `contextVars["summary"]` or explicit `stage.memoryContent`.
+9. `PREPARE_EMAIL`: Resolves `emailSubject` and `emailBodyTemplate` (automatically appending `{{summary}}` if template omitted the placeholder), transitions task status to `PENDING_CONFIRMATION`, sets `_pendingExternalAction`, speaks notification aloud, and waits for explicit UI approval (`approveAndLaunchEmailDraft()` vs `cancelExternalAction()`).
 
 ### 10.3 `WebResearchTool.kt` 3-Source Cascade
 
@@ -613,15 +652,16 @@ Runs sequentially on `Dispatchers.IO` and deduplicates up to 6 `WebFinding(title
 
 ---
 
-## 11. All 5 Screens & Modal Dialogs (Compose UI Layer)
+## 11. All 5 Screens, Live Voice Mode & Modal Dialogs (Compose UI Layer)
 
-| Tab Index | Composable / File | Primary StateFlow Subscriptions & Interactions |
+| Tab / View | Composable / File | Primary StateFlow Subscriptions & Interactions |
 | --- | --- | --- |
-| `0` (**Nova**) | `AssistantScreen.kt` | Header orb (tap -> `HAPPY_TAP` bounce), Online/Offline badge, Interrupt TTS, Launch/Stop Overlay toggle, New Conversation, progress bars (`executionProgress`, `liveWorkflowProgress`, `DemonstrationRecordingBar`), Confirmation card, Message feed (`LazyColumn`), Quick Chips (`"Open Chrome"`, `"Scroll down"`, `"Read screen"`), Voice Mic + Text Composer. |
+| `0` (**Nova**) | `AssistantScreen.kt` | Header orb (tap -> `HAPPY_TAP` bounce), Online/Offline badge, Interrupt TTS, Launch/Stop Overlay toggle, New Conversation, Live Voice & Translator launch buttons, progress bars (`executionProgress`, `liveWorkflowProgress`, `DemonstrationRecordingBar`), Confirmation card, Message feed (`LazyColumn`), Quick Chips (`"What's the weather?"`, `"What is my 3rd task?"`, `"Open Chrome"`, `"Read screen"`), Voice Mic + Text Composer. |
 | `1` (**Skills**) | `SkillsScreen.kt` + `WorkflowStepEditorDialog.kt` | Sub-tabs (`Skills` / `Execution Logs`). Demonstration Mode launcher, search bar, Skill Cards (Run, Edit, Rename, Delete), expandable `DemonstrationReviewDialog` (with editable fields, parameter list, step add/edit/reorder/delete), `SkillEditDialog`, `SkillRenameDialog`, and per-step log timeline. |
-| `2` (**Memory**) | `MemoryScreen.kt` | Horizontal filter strip (`All` + 6 `MemoryCategory` chips with live counts), full-text search, category description + **Clear Category** sweep, Memory Cards showing category, `AUTO`/`USER` origin tag, 5-star importance indicator, `usageCount`, plus Add/Edit Modal with category dropdown and importance Slider (`1..5`). |
+| `2` (**Memory**) | `MemoryScreen.kt` | Two sub-tabs: **(a) Tasks & Notes** — ordered numbered checklist (`#1, #2, #3...`) with completion checkboxes, batch task creation dialog, note cards, `Clear Done`, and **Send to Notes App** launcher (Google Keep, Samsung Notes, Notion, Obsidian, etc.); **(b) Contextual Memory** — 6 `MemoryCategory` filter strip, full-text search, **Clear Category**, importance/usage badges, and Add/Edit Modal (`1..5`). |
 | `3` (**History**) | `HistoryScreen.kt` | Sub-tabs: **Conversations** (switch active thread, start new, cascade delete) & **Task Log** (status color badges `COMPLETED`/`FAILED`/`PENDING_CONFIRMATION`/`RUNNING`/`CANCELLED`, step progress, original prompt, feedback, Clear Task Log). |
-| `4` (**Setup**) | `SettingsAndPermissionsScreen.kt` | Guided cards for Microphone, Overlay permission + live Floating Overlay Switch, Accessibility Service, Notifications; Groq API key editor + masked preview + CI key badge; **Fetch Models** live list (`openai/gpt-oss-120b`, etc.) + manual model input; Auto-Speak & Offline Speech toggles + TTS Rate (`0.6x..1.6x`) & Pitch (`0.7x..1.4x`) sliders + on-device STT/TTS status indicators. |
+| `4` (**Setup**) | `SettingsAndPermissionsScreen.kt` + `WakeWordSettingsSection.kt` | Guided Permission Cards (Microphone, Floating Overlay + Switch, Accessibility UI & Screen Vision, Notifications, **Location Access (Local Weather)**); `"Hey Nova"` Wake-Word card (toggle, sensitivity/score sliders, Doze recovery status); Groq Key + **Fetch Models** + `openai/gpt-oss-120b`; Gemini Live API Key/Model + **Auto-Mute** switch + Voice/Translator defaults; Auto-Speak & Offline Speech sliders. |
+| **Live Overlay** | `VoiceModeScreen.kt` | Full-screen Gemini Live Voice & Two-Way Translator sheet over `MainActivity` showing live `NovaAvatarCanvas`, mic waveform, turn auto-mute indicator badge, slim capability pills (**Screen vision ready** / **Weather ready** / **Tasks ready** with 1-tap permission prompts), two-way language pickers, live streaming transcripts, Mute/Unmute, Interrupt, and End Call controls. |
 
 **Global Overlays Hosted at Root in `MainActivity.kt`**:
 - `SkillParametersDialog` (`pendingSkillParams`)
@@ -658,17 +698,18 @@ Scans `instruction + plan.summary + step.targetText + step.targetDescription + s
 
 ### 12.3 Android Manifest Permissions (`AndroidManifest.xml`)
 
-- `INTERNET` & `ACCESS_NETWORK_STATE` — Groq inference, `/models` discovery, `WebResearchTool`, and real-time `NetworkCallback` state.
-- `RECORD_AUDIO` — Runtime microphone voice input.
+- `INTERNET` & `ACCESS_NETWORK_STATE` — Groq inference, Gemini Live BiDi WebSocket, Open-Meteo weather/geocoding, `WebResearchTool`, and real-time `NetworkCallback` state.
+- `RECORD_AUDIO` — Runtime microphone input for STT, Sherpa-ONNX `"Hey Nova"` wake word, and Gemini Live voice chat.
+- `ACCESS_COARSE_LOCATION` & `ACCESS_FINE_LOCATION` — Runtime opt-in on-demand location lookup (`LocationWeatherService`) for local weather & forecast queries without background tracking.
 - `SYSTEM_ALERT_WINDOW` — Special app access (`ACTION_MANAGE_OVERLAY_PERMISSION`) for the floating bubble.
-- `FOREGROUND_SERVICE` & `FOREGROUND_SERVICE_SPECIAL_USE` (`PROPERTY_SPECIAL_USE_FGS_SUBTYPE`) — Android 14+ foreground service compliance.
-- `POST_NOTIFICATIONS` — Runtime notification permission (`API 33+`) for persistent overlay status notification.
-- `BIND_ACCESSIBILITY_SERVICE` — Opt-in Accessibility settings toggle.
-- `<queries>` declarations for `ACTION_MAIN`/`CATEGORY_LAUNCHER`, `android.speech.RecognitionService`, and `android.intent.action.TTS_SERVICE` (required on Android 11+ package visibility).
+- `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE` (`NovaOverlayService`) & `FOREGROUND_SERVICE_MICROPHONE` (`WakeWordService`, `LiveVoiceForegroundService`) — Android 14/15+ foreground service compliance.
+- `POST_NOTIFICATIONS` & `WAKE_LOCK` — Runtime notification permission (`API 33+`) and bounded wake lock for standby reliability.
+- `BIND_ACCESSIBILITY_SERVICE` — Opt-in Accessibility toggle for UI automation and on-command screen vision (`takeScreenshot`).
+- `<queries>` declarations for `ACTION_MAIN`/`CATEGORY_LAUNCHER`, `android.speech.RecognitionService`, `android.intent.action.TTS_SERVICE`, `Intent.ACTION_SEND` (`text/plain`), and `android.intent.action.CREATE_NOTE` (required on Android 11+ to discover external notes apps and speech engines).
 
 ---
 
-## 13. Room v3 Database Schema, DAOs & Migrations
+## 13. Room v4 Database Schema, DAOs & Migrations
 
 Database name: `nova_assistant.db` (`NovaDatabase.kt`, `exportSchema = true`, schemas written to `app/schemas/`).
 
@@ -739,6 +780,21 @@ CREATE TABLE contextual_memories (
     createdAt INTEGER NOT NULL,
     updatedAt INTEGER NOT NULL
 );
+
+-- v4 Ordered Tasks & Notes (MIGRATION_3_4)
+CREATE TABLE notes_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    entryType TEXT NOT NULL DEFAULT 'TASK', -- TASK | NOTE
+    title TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'General',
+    position INTEGER NOT NULL DEFAULT 1,
+    isCompleted INTEGER NOT NULL DEFAULT 0,
+    dueHint TEXT,
+    createdAt INTEGER NOT NULL,
+    updatedAt INTEGER NOT NULL,
+    completedAt INTEGER
+);
 ```
 
 ---
@@ -748,7 +804,7 @@ CREATE TABLE contextual_memories (
 ### 14.1 Gradle Toolchain (`app/build.gradle.kts` + `gradle/libs.versions.toml`)
 
 - **Plugins**: AGP `8.7.2`, Kotlin `2.0.21`, Kotlin Compose Plugin, Kotlin Serialization `1.7.3`, KSP `2.0.21-1.0.27`.
-- **Libraries**: Room `2.6.1`, DataStore `1.1.1`, Security Crypto (`androidx.security:security-crypto`), OkHttp `4.12.0`, Compose BOM `2024.11.00`, Material Icons Extended.
+- **Libraries**: Sherpa-ONNX `2.0.4` (`app/libs/sherpa-onnx-2.0.4.aar` + GigaSpeech 3.3M KWS assets verified by SHA-256), Room `2.6.1`, DataStore `1.1.1`, Security Crypto (`androidx.security:security-crypto`), OkHttp `4.12.0`, Compose BOM `2024.11.00`, Material Icons Extended.
 - **CI Env Injection**: Reads `System.getenv("GROQ_API_KEY")`, strips quotes/whitespace, escapes quotes/backslashes, and generates `BuildConfig.GROQ_API_KEY`.
 
 ### 14.2 Unit Test Suites (`app/src/test/java/com/nova/assistant/` & `src/data/`)
@@ -757,10 +813,15 @@ CREATE TABLE contextual_memories (
 | --- | --- |
 | `ActionPlanParserTest.kt` | Extracts `<nova_action>`/`<nova_plan>` cleanly, strips fences, applies `SensitiveActionGuard`. |
 | `AvatarGazeMathTest.kt` | Verifies 2.5D spherical yaw/pitch clamping, scroll direction mapping, and drag velocity kinematics. |
+| `GeminiLiveProtocolTest.kt` | Validates BiDi setup frames (including `inspect_user_screen`, `check_local_weather`, `manage_notes_and_tasks`), translate-model gating, video JPEG frames, and streaming transcript merging. |
 | `GroqModelSelectionTest.kt` | Verifies filtering non-chat models (`whisper`, `tts`, `guard`), ranking, and 404/decommissioned retry predicates. |
+| `LivePromptBuilderTest.kt` | Validates conversational prompt rules, all live tools, Two-Way Translator Twi/French/English instructions, heuristic language detection, and RMS math. |
+| `LiveTurnAutoMuteControllerTest.kt` | Verifies pause-after-speech auto-mute, bleed threshold gating, `TurnComplete` + playback drain unmute order, and watchdog safety unlock. |
 | `OfflineCommandRouterTest.kt` | Tests regex routes (`open & search`, `scroll`, `back`, `home`, `read screen`, sensitive `tap`). |
 | `Phase3IntelligenceAndMemoryTest.kt` | Validates `<nova_plan>` parsing, `<nova_memory>` extraction, 6-category normalization, prompt snapshot generation, and HTML stripping. |
 | `SkillMatcherAndWorkflowTest.kt` | Tests fuzzy skill scoring, `with`/`for`/`key=value` inline parameter extraction, and demonstration fallback synthesis. |
+| `WakeWordSystemTest.kt` | Tests Sherpa-ONNX keyword encoding, RMS silence detection, cooldown debouncing, and timeout standby transitions. |
+| `WeatherAndNotesTest.kt` | Tests Open-Meteo geocoding/forecast JSON parsing (`°C` & `°F`), ordinal task resolution (`"third"`/`"last"`/`#3`), batch splitting, and direct notes command parsing. |
 | `src/data/novaContent.test.ts` | Validates interactive web landing page data, email alert validation, 6 memory schemas, and guide builder (`npx --yes tsx --test src/data/novaContent.test.ts`). |
 
 ### 14.3 Codemagic Pipelines (`codemagic.yaml`)
@@ -811,13 +872,15 @@ CREATE TABLE contextual_memories (
 
 - **Application & Orchestration (`com.nova.assistant`)**: `NovaApplication.kt`, `MainActivity.kt`, `NovaCoordinator.kt`
 - **AI & Web Research (`com.nova.assistant.ai`)**: `GroqClient.kt`, `WebResearchTool.kt`
-- **Accessibility & Automation (`com.nova.assistant.accessibility`)**: `NovaAccessibilityService.kt`, `DemonstrationRecorder.kt`, `WorkflowEngine.kt`, `AutomationExecutor.kt`, `InstalledAppsResolver.kt`
-- **Pure Domain Logic & Models (`com.nova.assistant.domain`)**: `NovaModels.kt`, `WorkflowModels.kt`, `WorkflowSerializer.kt`, `TaskPlanModels.kt`, `MemoryModels.kt`, `MemoryContextBuilder.kt`, `ActionPlanParser.kt`, `SkillMatcher.kt`, `OfflineCommandRouter.kt`, `AvatarGazeMath.kt`
+- **Accessibility, Apps & Automation (`com.nova.assistant.accessibility`)**: `NovaAccessibilityService.kt`, `DemonstrationRecorder.kt`, `WorkflowEngine.kt`, `AutomationExecutor.kt`, `InstalledAppsResolver.kt`
+- **Pure Domain Logic & Models (`com.nova.assistant.domain`)**: `NovaModels.kt`, `WorkflowModels.kt`, `WorkflowSerializer.kt`, `TaskPlanModels.kt`, `MemoryModels.kt`, `MemoryContextBuilder.kt`, `ActionPlanParser.kt`, `SkillMatcher.kt`, `OfflineCommandRouter.kt`, `AvatarGazeMath.kt`, `VoiceModeModels.kt`, `LivePromptBuilder.kt`, `WeatherFormatter.kt`, `NotesTasksHelper.kt`
 - **Database, Security & Preferences (`com.nova.assistant.data.*`)**: `local/NovaDatabase.kt`, `local/NovaEntities.kt`, `local/NovaDaos.kt`, `preferences/SecureKeyStore.kt`, `preferences/SettingsRepository.kt`
+- **Location & Weather (`com.nova.assistant.location`)**: `LocationWeatherService.kt`
 - **Floating Overlay (`com.nova.assistant.overlay`)**: `NovaOverlayService.kt`, `OverlayLifecycleOwner.kt`
-- **Voice & System (`com.nova.assistant.voice`, `util`)**: `NovaSpeechRecognizer.kt`, `NovaTextToSpeech.kt`, `NetworkMonitor.kt`, `PermissionHelper.kt`
-- **Jetpack Compose UI (`com.nova.assistant.ui.*`)**: `theme/Theme.kt`, `components/NovaSplashScreen.kt`, `components/NovaAvatarCanvas.kt`, `components/WorkflowDialogs.kt`, `components/WorkflowStepEditorDialog.kt`, `screens/AssistantScreen.kt`, `screens/SkillsScreen.kt`, `screens/MemoryScreen.kt`, `screens/HistoryScreen.kt`, `screens/SettingsAndPermissionsScreen.kt`
+- **Voice, Live Speech & Auto-Mute (`com.nova.assistant.voice`, `util`)**: `NovaSpeechRecognizer.kt`, `NovaTextToSpeech.kt`, `AndroidLiveAudioEngine.kt`, `GeminiLiveProtocol.kt`, `GeminiLiveVoiceProvider.kt`, `LiveTurnAutoMuteController.kt`, `LiveVoiceForegroundService.kt`, `NetworkMonitor.kt`, `PermissionHelper.kt`
+- **Offline Wake Word (`com.nova.assistant.wakeword`)**: `WakeWordModels.kt`, `WakeWordEngine.kt`, `SherpaOnnxWakeWordEngine.kt`, `WakeWordKeywordEncoder.kt`, `WakeWordAudioProcessor.kt`, `WakeWordTimeoutController.kt`, `WakeWordNotificationManager.kt`, `WakeWordService.kt`, `WakeWordManager.kt`, `WakeWordBootGuard.kt`
+- **Jetpack Compose UI (`com.nova.assistant.ui.*`)**: `theme/Theme.kt`, `components/NovaSplashScreen.kt`, `components/NovaAvatarCanvas.kt`, `components/WorkflowDialogs.kt`, `components/WorkflowStepEditorDialog.kt`, `screens/AssistantScreen.kt`, `screens/SkillsScreen.kt`, `screens/MemoryScreen.kt`, `screens/HistoryScreen.kt`, `screens/SettingsAndPermissionsScreen.kt`, `screens/VoiceModeScreen.kt`, `screens/WakeWordSettingsSection.kt`
 - **Android Manifest & Resources (`app/src/main/res`)**: `AndroidManifest.xml`, `drawable/ic_launcher_background.xml`, `drawable/ic_launcher_foreground.xml`, `drawable/ic_nova_notification.xml`, `mipmap-anydpi-v26/ic_launcher*.xml`, `values/themes.xml`, `values-v31/themes.xml`, `values/colors.xml`, `values/strings.xml`, `xml/nova_accessibility_config.xml`
-- **Unit Tests (`app/src/test/java/com/nova/assistant`)**: `ActionPlanParserTest.kt`, `AvatarGazeMathTest.kt`, `GroqModelSelectionTest.kt`, `OfflineCommandRouterTest.kt`, `Phase3IntelligenceAndMemoryTest.kt`, `SkillMatcherAndWorkflowTest.kt`
+- **Unit Tests (`app/src/test/java/com/nova/assistant`)**: `ActionPlanParserTest.kt`, `AvatarGazeMathTest.kt`, `GeminiLiveProtocolTest.kt`, `GroqModelSelectionTest.kt`, `LivePromptBuilderTest.kt`, `LiveTurnAutoMuteControllerTest.kt`, `OfflineCommandRouterTest.kt`, `Phase3IntelligenceAndMemoryTest.kt`, `SkillMatcherAndWorkflowTest.kt`, `WakeWordSystemTest.kt`, `WeatherAndNotesTest.kt`
 - **Build & CI**: `build.gradle.kts`, `app/build.gradle.kts`, `gradle/libs.versions.toml`, `codemagic.yaml`
 - **Web Companion & Interactive Showcase (`src/`)**: `App.tsx`, `data/novaContent.ts`, `data/novaContent.test.ts`, `components/NovaCharacterInteractive.tsx`, `components/PipelinePlayground.tsx`, `components/ArchitectureAndGuide.tsx`, `assets/images/nova_device_showcase_1796829169702.jpg`, `assets/images/nova_neural_architecture_1796829167923.jpg`

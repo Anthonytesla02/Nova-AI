@@ -112,3 +112,25 @@ data class MemoryEntity(
     val createdAt: Long,
     val updatedAt: Long
 )
+
+@Entity(
+    tableName = "notes_tasks",
+    indices = [
+        Index(value = ["entryType"]),
+        Index(value = ["isCompleted", "position"])
+    ]
+)
+data class NoteTaskEntity(
+    @PrimaryKey(autoGenerate = true)
+    val id: Long = 0L,
+    val entryType: String = "TASK",
+    val title: String,
+    val content: String = "",
+    val category: String = "General",
+    val position: Int = 1,
+    val isCompleted: Boolean = false,
+    val dueHint: String? = null,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val completedAt: Long? = null
+)

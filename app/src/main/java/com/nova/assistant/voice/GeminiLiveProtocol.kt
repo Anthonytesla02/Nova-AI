@@ -18,7 +18,8 @@ import kotlinx.serialization.json.putJsonObject
 data class LiveToolCall(
     val id: String,
     val name: String,
-    val commandArgument: String
+    val commandArgument: String,
+    val arguments: Map<String, String> = emptyMap()
 )
 
 sealed class LiveServerEvent {
@@ -44,6 +45,8 @@ object GeminiLiveProtocol {
     const val DEDICATED_TRANSLATE_MODEL = "gemini-4-live-translate"
     const val TOOL_DEVICE_COMMAND = "trigger_nova_device_command"
     const val TOOL_INSPECT_USER_SCREEN = "inspect_user_screen"
+    const val TOOL_CHECK_WEATHER = "check_local_weather"
+    const val TOOL_MANAGE_NOTES_TASKS = "manage_notes_and_tasks"
 
     const val STANDARD_WS_URL =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -187,6 +190,67 @@ object GeminiLiveProtocol {
                                         }
                                     }
                                 })
+                                add(buildJsonObject {
+                                    put("name", TOOL_CHECK_WEATHER)
+                                    put(
+                                        "description",
+                                        "Checks real-time current weather and upcoming forecast for the user's device location or a requested city using battery-efficient on-demand location."
+                                    )
+                                    put("behavior", "NON_BLOCKING")
+                                    putJsonObject("parameters") {
+                                        put("type", "OBJECT")
+                                        putJsonObject("properties") {
+                                            putJsonObject("location") {
+                                                put("type", "STRING")
+                                                put("description", "Optional city/area name. Leave empty for the user's current device location.")
+                                            }
+                                            putJsonObject("timeframe") {
+                                                put("type", "STRING")
+                                                put("description", "Requested window: now, today, tonight, tomorrow, or week.")
+                                            }
+                                        }
+                                    }
+                                })
+                                add(buildJsonObject {
+                                    put("name", TOOL_MANAGE_NOTES_TASKS)
+                                    put(
+                                        "description",
+                                        "Creates, queries by position number or title, completes, deletes, or exports tasks and notes in Nova's persistent database or an external notes app."
+                                    )
+                                    put("behavior", "NON_BLOCKING")
+                                    putJsonObject("parameters") {
+                                        put("type", "OBJECT")
+                                        putJsonObject("properties") {
+                                            putJsonObject("action") {
+                                                put("type", "STRING")
+                                                put("description", "One of: ADD_TASKS, ADD_NOTE, GET_TASK, LIST_TASKS, LIST_NOTES, COMPLETE_TASK, DELETE_TASK, SHARE_EXTERNAL")
+                                            }
+                                            putJsonObject("items") {
+                                                put("type", "STRING")
+                                                put("description", "Comma or newline separated items for ADD_TASKS.")
+                                            }
+                                            putJsonObject("title") {
+                                                put("type", "STRING")
+                                                put("description", "Note title or target task text.")
+                                            }
+                                            putJsonObject("content") {
+                                                put("type", "STRING")
+                                                put("description", "Note body text for ADD_NOTE.")
+                                            }
+                                            putJsonObject("index") {
+                                                put("type", "STRING")
+                                                put("description", "1-based task number (e.g. '3' for third task, or '-1' for last task).")
+                                            }
+                                            putJsonObject("appName") {
+                                                put("type", "STRING")
+                                                put("description", "Optional external notes app name such as Google Keep, Samsung Notes, Notion, or Obsidian.")
+                                            }
+                                        }
+                                        putJsonArray("required") {
+                                            add(JsonPrimitive("action"))
+                                        }
+                                    }
+                                })
                             }
                         })
                     }
@@ -285,10 +349,26 @@ object GeminiLiveProtocol {
                     val id = callObj["id"]?.jsonPrimitive?.contentOrNull ?: ""
                     val name = callObj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
                     val argsObj = runCatching { callObj["args"]?.jsonObject }.getOrNull()
-                    val cmd = argsObj?.get("command")?.jsonPrimitive?.contentOrNull
-                        ?: argsObj?.get("question")?.jsonPrimitive?.contentOrNull
+                    val argMap = buildMap<String, String> {
+                        argsObj?.forEach { (k, v) ->
+                            val asText = when (v) {
+                                is JsonPrimitive -> v.contentOrNull.orEmpty()
+                                is JsonArray -> v.mapNotNull { el ->
+                                    runCatching { el.jsonPrimitive.contentOrNull }.getOrNull()
+                                }.joinToString(", ")
+                                else -> v.toString()
+                            }
+                            if (asText.isNotEmpty()) {
+                                put(k, asText)
+                            }
+                        }
+                    }
+                    val cmd = argMap["command"]
+                        ?: argMap["question"]
+                        ?: argMap["action"]
+                        ?: argMap["location"]
                         ?: ""
-                    LiveToolCall(id = id, name = name, commandArgument = cmd)
+                    LiveToolCall(id = id, name = name, commandArgument = cmd, arguments = argMap)
                 }
                 if (mapped.isNotEmpty()) {
                     events += LiveServerEvent.ToolCallRequest(mapped)

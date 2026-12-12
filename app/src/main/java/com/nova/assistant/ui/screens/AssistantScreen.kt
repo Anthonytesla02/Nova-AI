@@ -619,10 +619,12 @@ private fun MessageBubble(message: MessageEntity) {
 @Composable
 private fun StarterPromptsRow(onSelectPrompt: (String) -> Unit) {
     val prompts = listOf(
-        "Find Kotlin 2.1 highlights online, organize a summary, and prepare an email",
-        "Open Chrome and search for the latest Android updates",
+        "What's the weather like right now and later today?",
+        "Add these to my tasks: buy groceries, call Alex, finish report",
+        "What is my third task?",
         "What's on my screen right now?",
-        "Open Settings"
+        "Find Kotlin 2.1 highlights online, organize a summary, and prepare an email",
+        "Open Chrome and search for the latest Android updates"
     )
     Row(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
