@@ -79,12 +79,12 @@ class WeatherAndNotesTest {
 
         val tomorrowSpeech = WeatherFormatter.formatSpokenReport(report, "tomorrow")
         assertTrue(tomorrowSpeech.contains("Tomorrow in Accra, Greater Accra"))
-        assertTrue(tomorrowSpeech.contains("moderate rain showers"))
+        assertTrue(tomorrowSpeech.contains("slight rain showers"))
         assertTrue(tomorrowSpeech.contains("65%"))
 
         val weekSpeech = WeatherFormatter.formatSpokenReport(report, "week")
         assertTrue(weekSpeech.contains("Today: partly cloudy"))
-        assertTrue(weekSpeech.contains("Tomorrow: moderate rain showers"))
+        assertTrue(weekSpeech.contains("Tomorrow: slight rain showers"))
 
         assertTrue(WeatherFormatter.prefersFahrenheit(Locale.US))
         assertFalse(WeatherFormatter.prefersFahrenheit(Locale.UK))
