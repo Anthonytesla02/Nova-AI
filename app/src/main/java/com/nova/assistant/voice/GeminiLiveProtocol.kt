@@ -500,10 +500,10 @@ object GeminiLiveProtocol {
                     }
                     val cmd = argMap["command"]
                         ?: argMap["question"]
-                        ?: argMap["action"]
-                        ?: argMap["location"]
                         ?: argMap["caption"]
                         ?: argMap["label"]
+                        ?: argMap["action"]
+                        ?: argMap["location"]
                         ?: ""
                     LiveToolCall(id = id, name = name, commandArgument = cmd, arguments = argMap)
                 }
