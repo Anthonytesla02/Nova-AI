@@ -80,4 +80,22 @@ class LivePromptBuilderTest {
         val rms = AndroidLiveAudioEngine.computeNormalizedRms(loud)
         assertTrue(rms > 0.5f && rms <= 1.0f)
     }
+
+    @Test
+    fun buildsSkydiveCopilotInstructionWithCoordinatesToolsAndSafety() {
+        val prompt = LivePromptBuilder.buildSkydiveCopilotInstruction(
+            preferredLanguage = SupportedLanguage.ENGLISH,
+            speedTier = com.nova.assistant.domain.SkydiveSpeedTier.TURBO,
+            annotationsEnabled = true,
+            memorySnapshot = "- Prefers dark mode"
+        )
+
+        assertTrue(prompt.contains("0 to 1000"))
+        assertTrue(prompt.contains("skydive_act_on_screen"))
+        assertTrue(prompt.contains("skydive_annotate_screen"))
+        assertTrue(prompt.contains("Turbo"))
+        assertTrue(prompt.contains("TARGET_RING"))
+        assertTrue(prompt.contains("NEVER silently confirm payments"))
+        assertTrue(prompt.contains("Prefers dark mode"))
+    }
 }

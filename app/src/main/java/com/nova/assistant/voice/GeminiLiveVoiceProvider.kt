@@ -3,9 +3,12 @@ package com.nova.assistant.voice
 import android.content.Context
 import android.util.Base64
 import com.nova.assistant.data.preferences.NovaSettings
+import com.nova.assistant.domain.FrameStreamDecision
 import com.nova.assistant.domain.LiveAudioOutputMode
 import com.nova.assistant.domain.LivePromptBuilder
 import com.nova.assistant.domain.LiveVoiceState
+import com.nova.assistant.domain.SkydiveFrameStreamPolicy
+import com.nova.assistant.domain.SkydiveSpeedTier
 import com.nova.assistant.domain.SupportedLanguage
 import com.nova.assistant.domain.TranslatorDetectionState
 import com.nova.assistant.domain.VoiceSessionMode
@@ -53,12 +56,30 @@ data class LiveScreenVisionResult(
     val toolResponseText: String
 )
 
+data class SkydiveCapturedFrame(
+    val jpegBase64: String? = null,
+    val frameHash: Long = 0L,
+    val activePackage: String? = null,
+    val isRateLimited: Boolean = false,
+    val error: String? = null
+)
+
+data class SkydiveActionOutcome(
+    val toolResponseText: String,
+    val freshFrameBase64: String? = null,
+    val noticeLabel: String? = null
+)
+
 class GeminiLiveVoiceProvider(
     context: Context,
     private val onExecuteDeviceCommand: suspend (String) -> String,
     private val onInspectUserScreen: (suspend (String) -> LiveScreenVisionResult)? = null,
     private val onCheckWeather: (suspend (location: String?, timeframe: String?) -> String)? = null,
-    private val onManageNotesTasks: (suspend (Map<String, String>) -> String)? = null
+    private val onManageNotesTasks: (suspend (Map<String, String>) -> String)? = null,
+    private val onRequestSkydiveFrame: (suspend (SkydiveSpeedTier) -> SkydiveCapturedFrame?)? = null,
+    private val onSkydiveFrameStreamStats: ((sentDelta: Int, skippedDelta: Int, pkg: String?) -> Unit)? = null,
+    private val onExecuteSkydiveAction: (suspend (Map<String, String>) -> SkydiveActionOutcome)? = null,
+    private val onSkydiveAnnotate: (suspend (Map<String, String>) -> String)? = null
 ) {
     private val liveExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         if (!endedExplicitly) {
@@ -118,6 +139,13 @@ class GeminiLiveVoiceProvider(
     private var connectJob: Job? = null
     private var reconnectJob: Job? = null
     private var autoMuteWatchdogJob: Job? = null
+    private var skydiveStreamJob: Job? = null
+
+    private val skydiveFrameLock = Any()
+    private val skydiveFramePolicy = SkydiveFrameStreamPolicy()
+
+    @Volatile
+    private var skydiveVideoPaused: Boolean = false
 
     private val autoMuteLock = Any()
     private val autoMuteController = LiveTurnAutoMuteController(initialEnabled = true)
@@ -285,6 +313,8 @@ class GeminiLiveVoiceProvider(
     fun pauseSession(reason: String? = null) {
         if (endedExplicitly || _liveVoiceState.value == LiveVoiceState.DISCONNECTED) return
         isPaused = true
+        skydiveStreamJob?.cancel()
+        skydiveStreamJob = null
         synchronized(autoMuteLock) {
             autoMuteController.reset()
         }
@@ -351,6 +381,69 @@ class GeminiLiveVoiceProvider(
         _errorMessage.value = null
         _connectionDetail.value = "Live · ${_activeModel.value}"
         _liveVoiceState.value = if (isModelAudioPlaying) LiveVoiceState.SPEAKING else LiveVoiceState.LISTENING
+        if (cfg.mode == VoiceSessionMode.SKYDIVE_COPILOT && !skydiveVideoPaused) {
+            ensureSkydiveFrameStreamRunning(cfg)
+        }
+    }
+
+    fun setSkydiveVideoPaused(paused: Boolean) {
+        skydiveVideoPaused = paused
+        if (paused) {
+            skydiveStreamJob?.cancel()
+            skydiveStreamJob = null
+        } else {
+            val cfg = currentConfig
+            if (cfg != null && cfg.mode == VoiceSessionMode.SKYDIVE_COPILOT && setupCompleted && !isPaused && !endedExplicitly) {
+                synchronized(skydiveFrameLock) {
+                    skydiveFramePolicy.requestImmediateRefresh(
+                        System.currentTimeMillis(),
+                        SkydiveSpeedTier.fromRaw(cfg.settings.skydiveSpeedTier)
+                    )
+                }
+                ensureSkydiveFrameStreamRunning(cfg)
+            }
+        }
+    }
+
+    fun requestSkydiveImmediateRefresh() {
+        val cfg = currentConfig ?: return
+        synchronized(skydiveFrameLock) {
+            skydiveFramePolicy.requestImmediateRefresh(
+                System.currentTimeMillis(),
+                SkydiveSpeedTier.fromRaw(cfg.settings.skydiveSpeedTier)
+            )
+        }
+    }
+
+    fun updateSkydiveRuntimeConfig(tier: SkydiveSpeedTier) {
+        val cfg = currentConfig ?: return
+        currentConfig = cfg.copy(
+            settings = cfg.settings.copy(skydiveSpeedTier = tier.name)
+        )
+    }
+
+    fun sendTextSteerMessage(text: String): Boolean {
+        val clean = text.trim()
+        val ws = activeWebSocket
+        if (clean.isEmpty() || ws == null || !setupCompleted || endedExplicitly) {
+            return false
+        }
+        val sent = runCatching {
+            ws.send(GeminiLiveProtocol.buildClientTextTurnFrame(clean))
+        }.getOrDefault(false)
+        if (sent) {
+            upsertTranscript(
+                isUserInput = true,
+                rawText = clean,
+                isFinished = true,
+                mode = _sessionMode.value,
+                languageHint = null
+            )
+            if (!isModelAudioPlaying && !isPaused) {
+                _liveVoiceState.value = LiveVoiceState.THINKING
+            }
+        }
+        return sent
     }
 
     fun interruptResponse() {
@@ -371,8 +464,14 @@ class GeminiLiveVoiceProvider(
     fun endSession() {
         endedExplicitly = true
         isPaused = false
+        skydiveVideoPaused = false
         isSystemAckSuppressed = false
         _isMicMuted.value = false
+        skydiveStreamJob?.cancel()
+        skydiveStreamJob = null
+        synchronized(skydiveFrameLock) {
+            skydiveFramePolicy.reset()
+        }
         synchronized(autoMuteLock) {
             autoMuteController.reset()
         }
@@ -421,6 +520,49 @@ class GeminiLiveVoiceProvider(
         } else {
             autoMuteWatchdogJob?.cancel()
             autoMuteWatchdogJob = null
+        }
+    }
+
+    private fun ensureSkydiveFrameStreamRunning(config: LiveSessionRequestConfig) {
+        if (config.mode != VoiceSessionMode.SKYDIVE_COPILOT || onRequestSkydiveFrame == null) return
+        if (skydiveStreamJob?.isActive == true) return
+        skydiveStreamJob = scope.launch {
+            while (!endedExplicitly && !isPaused && !skydiveVideoPaused && setupCompleted) {
+                val activeCfg = currentConfig ?: break
+                if (activeCfg.mode != VoiceSessionMode.SKYDIVE_COPILOT) break
+                val tier = SkydiveSpeedTier.fromRaw(activeCfg.settings.skydiveSpeedTier)
+
+                val waitMs = synchronized(skydiveFrameLock) {
+                    skydiveFramePolicy.computeNextDelayMs(System.currentTimeMillis(), tier)
+                }
+                delay(waitMs)
+                if (endedExplicitly || isPaused || skydiveVideoPaused || !setupCompleted) break
+
+                val ws = activeWebSocket ?: break
+                val captured = runCatching { onRequestSkydiveFrame.invoke(tier) }.getOrNull()
+                if (captured == null) continue
+
+                val now = System.currentTimeMillis()
+                if (captured.isRateLimited) {
+                    synchronized(skydiveFrameLock) {
+                        skydiveFramePolicy.onRateLimited(now)
+                    }
+                    continue
+                }
+
+                val b64 = captured.jpegBase64
+                if (!b64.isNullOrBlank()) {
+                    val decision = synchronized(skydiveFrameLock) {
+                        skydiveFramePolicy.evaluateCapturedFrame(captured.frameHash, now)
+                    }
+                    if (decision == FrameStreamDecision.SEND_FRAME) {
+                        ws.send(GeminiLiveProtocol.buildRealtimeVideoFrame(b64))
+                        onSkydiveFrameStreamStats?.invoke(1, 0, captured.activePackage)
+                    } else {
+                        onSkydiveFrameStreamStats?.invoke(0, 1, captured.activePackage)
+                    }
+                }
+            }
         }
     }
 
@@ -575,8 +717,9 @@ class GeminiLiveVoiceProvider(
                 modelId = modelId,
                 voiceName = config.settings.geminiVoiceName,
                 systemInstruction = instruction,
-                enableDeviceTool = config.mode == VoiceSessionMode.COMPANION,
-                resumptionHandle = resumptionHandle
+                enableDeviceTool = config.mode != VoiceSessionMode.LIVE_TRANSLATOR,
+                resumptionHandle = resumptionHandle,
+                enableSkydiveTools = config.mode == VoiceSessionMode.SKYDIVE_COPILOT
             )
             webSocket.send(setupFrame)
         }
@@ -621,13 +764,23 @@ class GeminiLiveVoiceProvider(
                     synchronized(autoMuteLock) {
                         autoMuteController.reset()
                     }
+                    synchronized(skydiveFrameLock) {
+                        skydiveFramePolicy.reset()
+                    }
                     _isAutoMuted.value = false
                     autoMuteWatchdogJob?.cancel()
                     autoMuteWatchdogJob = null
                     syncMicPauseState()
                     _errorMessage.value = null
-                    _connectionDetail.value = "Live · $modelId"
+                    _connectionDetail.value = if (config.mode == VoiceSessionMode.SKYDIVE_COPILOT) {
+                        "Skydive Live · $modelId"
+                    } else {
+                        "Live · $modelId"
+                    }
                     _liveVoiceState.value = if (isPaused) LiveVoiceState.PAUSED else LiveVoiceState.LISTENING
+                    if (config.mode == VoiceSessionMode.SKYDIVE_COPILOT && !isPaused && !skydiveVideoPaused) {
+                        ensureSkydiveFrameStreamRunning(config)
+                    }
                 }
 
                 is LiveServerEvent.AudioChunk -> {
@@ -804,6 +957,51 @@ class GeminiLiveVoiceProvider(
                                     )
                                 }
 
+                                call.name == GeminiLiveProtocol.TOOL_SKYDIVE_ACT -> {
+                                    val outcome = runCatching {
+                                        onExecuteSkydiveAction?.invoke(call.arguments)
+                                            ?: SkydiveActionOutcome(toolResponseText = "Skydive screen action is unavailable.")
+                                    }.getOrElse { err ->
+                                        SkydiveActionOutcome(
+                                            toolResponseText = "Action error: ${err.localizedMessage ?: "unknown error"}"
+                                        )
+                                    }
+                                    outcome.freshFrameBase64?.takeIf { it.isNotBlank() }?.let { b64 ->
+                                        webSocket.send(GeminiLiveProtocol.buildRealtimeVideoFrame(b64))
+                                        onSkydiveFrameStreamStats?.invoke(1, 0, null)
+                                    }
+                                    outcome.noticeLabel?.takeIf { it.isNotBlank() }?.let { label ->
+                                        appendSystemNotice(label)
+                                    }
+                                    val tier = SkydiveSpeedTier.fromRaw(config.settings.skydiveSpeedTier)
+                                    synchronized(skydiveFrameLock) {
+                                        skydiveFramePolicy.requestImmediateRefresh(System.currentTimeMillis(), tier)
+                                    }
+                                    webSocket.send(
+                                        GeminiLiveProtocol.buildToolResponseFrame(
+                                            callId = call.id,
+                                            name = call.name,
+                                            resultMessage = outcome.toolResponseText
+                                        )
+                                    )
+                                }
+
+                                call.name == GeminiLiveProtocol.TOOL_SKYDIVE_ANNOTATE -> {
+                                    val annReply = runCatching {
+                                        onSkydiveAnnotate?.invoke(call.arguments)
+                                            ?: "Annotation updated."
+                                    }.getOrElse { err ->
+                                        "Annotation failed: ${err.localizedMessage ?: "unknown error"}"
+                                    }
+                                    webSocket.send(
+                                        GeminiLiveProtocol.buildToolResponseFrame(
+                                            callId = call.id,
+                                            name = call.name,
+                                            resultMessage = annReply
+                                        )
+                                    )
+                                }
+
                                 call.name == GeminiLiveProtocol.TOOL_DEVICE_COMMAND -> {
                                     val outcome = runCatching {
                                         onExecuteDeviceCommand(call.commandArgument)
@@ -919,6 +1117,12 @@ class GeminiLiveVoiceProvider(
         return when (config.mode) {
             VoiceSessionMode.COMPANION -> LivePromptBuilder.buildCompanionInstruction(
                 preferredLanguage = SupportedLanguage.fromCode(config.settings.geminiPreferredLanguage),
+                memorySnapshot = config.memorySnapshot
+            )
+            VoiceSessionMode.SKYDIVE_COPILOT -> LivePromptBuilder.buildSkydiveCopilotInstruction(
+                preferredLanguage = SupportedLanguage.fromCode(config.settings.geminiPreferredLanguage),
+                speedTier = SkydiveSpeedTier.fromRaw(config.settings.skydiveSpeedTier),
+                annotationsEnabled = config.settings.skydiveAnnotationsEnabled,
                 memorySnapshot = config.memorySnapshot
             )
             VoiceSessionMode.LIVE_TRANSLATOR -> LivePromptBuilder.buildTranslatorInstruction(

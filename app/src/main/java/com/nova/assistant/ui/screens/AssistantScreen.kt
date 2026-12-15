@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Layers
@@ -72,6 +73,7 @@ import com.nova.assistant.data.local.MessageEntity
 import com.nova.assistant.domain.DemonstrationRecordingState
 import com.nova.assistant.domain.MessageRole
 import com.nova.assistant.domain.NovaAvatarState
+import com.nova.assistant.domain.SkydiveState
 import com.nova.assistant.domain.VoiceSessionMode
 import com.nova.assistant.overlay.NovaOverlayService
 import com.nova.assistant.ui.components.DemonstrationRecordingBar
@@ -120,6 +122,7 @@ fun AssistantScreen(
     val permissions by coordinator.permissions.collectAsState()
     val overlayRunning by coordinator.overlayRunning.collectAsState()
     val avatarScreenCue by coordinator.avatarScreenCue.collectAsState()
+    val skydiveStatus by coordinator.skydiveStatus.collectAsState()
 
     var headerAvatarCenter by remember { mutableStateOf<Offset?>(null) }
     var inputText by remember { mutableStateOf("") }
@@ -219,6 +222,22 @@ fun AssistantScreen(
                             tint = NovaCoral
                         )
                     }
+                }
+
+                val skydiveActive = skydiveStatus.state != SkydiveState.INACTIVE
+                IconButton(
+                    onClick = {
+                        coordinator.launchSkydiveOverOtherApps(
+                            minimizeNovaUi = permissions.accessibilityEnabled && permissions.microphoneGranted
+                        )
+                    },
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Bolt,
+                        contentDescription = "Launch Skydive Screen Co-Pilot",
+                        tint = if (skydiveActive) NovaEmerald else NovaCyan
+                    )
                 }
 
                 IconButton(

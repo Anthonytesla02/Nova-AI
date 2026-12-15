@@ -50,12 +50,13 @@ test('validateEarlyAccessEmail rejects empty/malformed emails and accepts valid 
 });
 
 test('APP_CHAPTERS include internal workings, Kotlin snippets, and verbatim Groq prompts', () => {
-  assert.equal(APP_CHAPTERS.length, 8);
+  assert.equal(APP_CHAPTERS.length, 9);
   for (const ch of APP_CHAPTERS) {
     assert.ok(ch.howItWorks.trim().length > 40, `Expected detailed howItWorks in ${ch.id}`);
     assert.ok(ch.codeSnippet.filename.length > 0, `Missing snippet filename in ${ch.id}`);
     assert.ok(ch.codeSnippet.code.trim().length > 30, `Missing snippet code in ${ch.id}`);
   }
+  assert.ok(PLAYGROUND_SCENARIOS.some((s) => s.id === 'skydive-copilot'));
   assert.ok(VERBATIM_PROMPTS.mainSystemPrompt.includes('<nova_plan>'));
   assert.ok(VERBATIM_PROMPTS.mainSystemPrompt.includes('<nova_memory>'));
   assert.ok(VERBATIM_PROMPTS.mainSystemPrompt.includes('<nova_action>'));
@@ -70,6 +71,8 @@ test('buildFullGuideMarkdown compiles all chapters, snippets, prompts, and Room 
   const md = buildFullGuideMarkdown();
   assert.ok(md.includes('com.nova.assistant'));
   assert.ok(md.includes('<nova_plan>'));
+  assert.ok(md.includes('SkydiveEngineHelper'));
+  assert.ok(md.includes('skydive_act_on_screen'));
   assert.ok(md.includes(VERBATIM_PROMPTS.organizeSummaryPrompt));
   assert.ok(md.includes(VERBATIM_PROMPTS.adaptUiStepPrompt));
   assert.ok(md.includes('contextual_memories'));

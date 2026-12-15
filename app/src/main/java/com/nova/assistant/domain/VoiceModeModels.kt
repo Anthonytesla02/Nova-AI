@@ -13,6 +13,7 @@ enum class LiveVoiceState {
 
 enum class VoiceSessionMode {
     COMPANION,
+    SKYDIVE_COPILOT,
     LIVE_TRANSLATOR
 }
 

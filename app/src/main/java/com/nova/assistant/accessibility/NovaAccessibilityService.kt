@@ -16,11 +16,14 @@ import androidx.core.content.ContextCompat
 import com.nova.assistant.domain.AvatarCueType
 import com.nova.assistant.domain.AvatarScreenCue
 import com.nova.assistant.domain.ScrollDirection
+import com.nova.assistant.domain.SkydiveEngineHelper
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
+import java.util.zip.CRC32
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -33,6 +36,15 @@ data class LiveScreenSnapshot(
     val screenshotError: String? = null
 )
 
+data class SkydiveFrameResult(
+    val visualJpegBase64: String? = null,
+    val frameHash: Long = 0L,
+    val activePackage: String? = null,
+    val screenSummary: String? = null,
+    val isRateLimited: Boolean = false,
+    val screenshotError: String? = null
+)
+
 class NovaAccessibilityService : AccessibilityService() {
 
     private var lastCueScrollKey: String = ""
@@ -41,6 +53,7 @@ class NovaAccessibilityService : AccessibilityService() {
     private var lastCueScrollX: Int = -1
     private var lastCueWindowPkg: String = ""
     private var lastScrollOrTextCueMs: Long = 0L
+    private var lastTakeoverSignalMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -50,12 +63,15 @@ class NovaAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val ev = event ?: return
-        if (!demoRecordingActive && !avatarCueMonitoringEnabled) return
+        if (!demoRecordingActive && !avatarCueMonitoringEnabled && !skydiveHumanTakeoverEnabled) return
 
         if (demoRecordingActive) {
             demonstrationRecorder?.onAccessibilityEvent(ev) {
                 inspectActiveScreenSummary(maxItems = 12)
             }
+        }
+        if (skydiveHumanTakeoverEnabled) {
+            detectHumanTakeoverInteraction(ev)
         }
         if (avatarCueMonitoringEnabled) {
             dispatchAvatarCueIfRelevant(ev)
@@ -64,7 +80,7 @@ class NovaAccessibilityService : AccessibilityService() {
 
     fun applyMonitoringConfig() {
         val info = serviceInfo ?: return
-        val desiredEvents = if (demoRecordingActive || avatarCueMonitoringEnabled) {
+        val desiredEvents = if (demoRecordingActive || avatarCueMonitoringEnabled || skydiveHumanTakeoverEnabled) {
             ACTIVE_EVENT_TYPES
         } else {
             0
@@ -73,6 +89,26 @@ class NovaAccessibilityService : AccessibilityService() {
             info.eventTypes = desiredEvents
             runCatching { serviceInfo = info }
         }
+    }
+
+    private fun detectHumanTakeoverInteraction(event: AccessibilityEvent) {
+        val now = System.currentTimeMillis()
+        if (now < programmaticActionSuppressUntilMs) return
+        if (now - lastTakeoverSignalMs < 650L) return
+
+        val pkg = event.packageName?.toString().orEmpty()
+        if (pkg.isBlank() || pkg == packageName || pkg == "com.android.systemui" || pkg.contains("inputmethod")) {
+            return
+        }
+
+        val reason = when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> "Manual tap detected"
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> "Manual scroll detected"
+            else -> null
+        } ?: return
+
+        lastTakeoverSignalMs = now
+        onUserPhysicalInteraction?.invoke(reason)
     }
 
     private fun dispatchAvatarCueIfRelevant(event: AccessibilityEvent) {
@@ -209,6 +245,7 @@ class NovaAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        onServiceDisconnectedCallback?.invoke()
         if (instance === this) {
             instance = null
         }
@@ -216,6 +253,7 @@ class NovaAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        onServiceDisconnectedCallback?.invoke()
         if (instance === this) {
             instance = null
         }
@@ -260,6 +298,39 @@ class NovaAccessibilityService : AccessibilityService() {
         return rootInActiveWindow?.packageName?.toString()
     }
 
+    suspend fun captureSkydiveFrame(
+        maxDimensionPx: Int = 768,
+        jpegQuality: Int = 62,
+        includeSummary: Boolean = false
+    ): SkydiveFrameResult {
+        val pkg = activePackageName()
+        val summary = if (includeSummary) inspectActiveScreenSummary(maxItems = 24) else null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return SkydiveFrameResult(
+                activePackage = pkg,
+                screenSummary = summary,
+                screenshotError = "Live video stream requires Android 11+."
+            )
+        }
+        val capture = captureScreenshotBytes(maxDimensionPx, jpegQuality)
+        if (capture.jpegBytes == null) {
+            return SkydiveFrameResult(
+                activePackage = pkg,
+                screenSummary = summary,
+                isRateLimited = capture.errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT,
+                screenshotError = capture.errorMessage
+            )
+        }
+        val hash = computeCrc32Hash(capture.jpegBytes)
+        val b64 = Base64.encodeToString(capture.jpegBytes, Base64.NO_WRAP)
+        return SkydiveFrameResult(
+            visualJpegBase64 = b64,
+            frameHash = hash,
+            activePackage = pkg,
+            screenSummary = summary
+        )
+    }
+
     suspend fun captureScreenForVision(
         maxDimensionPx: Int = 960,
         jpegQuality: Int = 74
@@ -274,21 +345,34 @@ class NovaAccessibilityService : AccessibilityService() {
                 screenshotError = "Visual screenshot requires Android 11+ (using UI text summary)."
             )
         }
-        val (b64, err) = captureScreenshotJpegBase64(maxDimensionPx, jpegQuality)
+        val capture = captureScreenshotBytes(maxDimensionPx, jpegQuality)
+        val b64 = capture.jpegBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
         return LiveScreenSnapshot(
             activePackage = pkg,
             screenSummary = summary,
             visualJpegBase64 = b64,
-            screenshotError = err
+            screenshotError = capture.errorMessage
         )
     }
 
+    private data class ScreenshotByteOutcome(
+        val jpegBytes: ByteArray? = null,
+        val errorCode: Int? = null,
+        val errorMessage: String? = null
+    )
+
+    private fun computeCrc32Hash(bytes: ByteArray): Long {
+        val crc = CRC32()
+        crc.update(bytes)
+        return crc.value xor (bytes.size.toLong() shl 32)
+    }
+
     @RequiresApi(Build.VERSION_CODES.R)
-    private suspend fun captureScreenshotJpegBase64(
+    private suspend fun captureScreenshotBytes(
         maxDimensionPx: Int,
         jpegQuality: Int
-    ): Pair<String?, String?> {
-        val deferred = CompletableDeferred<Pair<Bitmap?, String?>>()
+    ): ScreenshotByteOutcome {
+        val deferred = CompletableDeferred<Triple<Bitmap?, Int?, String?>>()
         val executor = ContextCompat.getMainExecutor(this)
         runCatching {
             takeScreenshot(
@@ -305,13 +389,13 @@ class NovaAccessibilityService : AccessibilityService() {
                             )
                             softBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
                             if (softBitmap == null) {
-                                deferred.complete(null to "Could not decode screen bitmap.")
+                                deferred.complete(Triple(null, null, "Could not decode screen bitmap."))
                             } else {
-                                deferred.complete(softBitmap to null)
+                                deferred.complete(Triple(softBitmap, null, null))
                             }
                         } catch (t: Throwable) {
                             softBitmap?.recycle()
-                            deferred.complete(null to (t.localizedMessage ?: "Screen capture error."))
+                            deferred.complete(Triple(null, null, t.localizedMessage ?: "Screen capture error."))
                         } finally {
                             hwBitmap?.recycle()
                             runCatching { screenshot.hardwareBuffer.close() }
@@ -326,18 +410,18 @@ class NovaAccessibilityService : AccessibilityService() {
                                 "This app prevents screenshots due to a protected/secure screen."
                             else -> "Screenshot unavailable (error $errorCode)."
                         }
-                        deferred.complete(null to reason)
+                        deferred.complete(Triple(null, errorCode, reason))
                     }
                 }
             )
         }.onFailure { err ->
-            deferred.complete(null to (err.localizedMessage ?: "Could not request screenshot."))
+            deferred.complete(Triple(null, null, err.localizedMessage ?: "Could not request screenshot."))
         }
 
-        val (rawBitmap, failureReason) = withTimeoutOrNull(3_500L) { deferred.await() }
-            ?: (null to "Screen capture timed out.")
+        val (rawBitmap, errCode, failureReason) = withTimeoutOrNull(3_500L) { deferred.await() }
+            ?: Triple(null, null, "Screen capture timed out.")
         if (rawBitmap == null) {
-            return null to failureReason
+            return ScreenshotByteOutcome(errorCode = errCode, errorMessage = failureReason)
         }
 
         return withContext(Dispatchers.Default) {
@@ -357,11 +441,11 @@ class NovaAccessibilityService : AccessibilityService() {
                 val stream = ByteArrayOutputStream(48 * 1024)
                 val compressed = targetBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(45, 92), stream)
                 if (!compressed) {
-                    return@withContext null to "Failed to encode screen image."
+                    return@withContext ScreenshotByteOutcome(errorMessage = "Failed to encode screen image.")
                 }
-                Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP) to null
+                ScreenshotByteOutcome(jpegBytes = stream.toByteArray())
             } catch (t: Throwable) {
-                null to (t.localizedMessage ?: "Failed to encode screen image.")
+                ScreenshotByteOutcome(errorMessage = t.localizedMessage ?: "Failed to encode screen image.")
             } finally {
                 if (scaledBitmap != null && scaledBitmap !== rawBitmap) {
                     runCatching { scaledBitmap?.recycle() }
@@ -577,7 +661,138 @@ class NovaAccessibilityService : AccessibilityService() {
         return dispatchGestureAwait(gesture)
     }
 
+    fun markProgrammaticActionWindow(durationMs: Long = 950L) {
+        programmaticActionSuppressUntilMs = System.currentTimeMillis() + durationMs.coerceIn(250L, 2_500L)
+    }
+
+    suspend fun dispatchTapNorm(xNorm: Float, yNorm: Float): Boolean {
+        val metrics = resources.displayMetrics
+        val (px, py) = SkydiveEngineHelper.normalizedToPixels(
+            xNorm = xNorm,
+            yNorm = yNorm,
+            screenWidthPx = metrics.widthPixels,
+            screenHeightPx = metrics.heightPixels
+        )
+        markProgrammaticActionWindow()
+        return dispatchTapGesture(px, py)
+    }
+
+    suspend fun dispatchDoubleTapNorm(xNorm: Float, yNorm: Float): Boolean {
+        val metrics = resources.displayMetrics
+        val (px, py) = SkydiveEngineHelper.normalizedToPixels(
+            xNorm = xNorm,
+            yNorm = yNorm,
+            screenWidthPx = metrics.widthPixels,
+            screenHeightPx = metrics.heightPixels
+        )
+        markProgrammaticActionWindow()
+        val p1 = Path().apply { moveTo(px, py) }
+        val p2 = Path().apply { moveTo(px, py) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p1, 0L, 50L))
+            .addStroke(GestureDescription.StrokeDescription(p2, 130L, 50L))
+            .build()
+        return dispatchGestureAwait(gesture)
+    }
+
+    suspend fun dispatchLongPressNorm(xNorm: Float, yNorm: Float): Boolean {
+        val metrics = resources.displayMetrics
+        val (px, py) = SkydiveEngineHelper.normalizedToPixels(
+            xNorm = xNorm,
+            yNorm = yNorm,
+            screenWidthPx = metrics.widthPixels,
+            screenHeightPx = metrics.heightPixels
+        )
+        markProgrammaticActionWindow(1_250L)
+        val path = Path().apply { moveTo(px, py) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 650L))
+            .build()
+        return dispatchGestureAwait(gesture)
+    }
+
+    suspend fun dispatchSwipeNorm(
+        x1Norm: Float,
+        y1Norm: Float,
+        x2Norm: Float,
+        y2Norm: Float,
+        durationMs: Long = 320L
+    ): Boolean {
+        val metrics = resources.displayMetrics
+        val (sx, sy) = SkydiveEngineHelper.normalizedToPixels(
+            x1Norm,
+            y1Norm,
+            metrics.widthPixels,
+            metrics.heightPixels
+        )
+        val (ex, ey) = SkydiveEngineHelper.normalizedToPixels(
+            x2Norm,
+            y2Norm,
+            metrics.widthPixels,
+            metrics.heightPixels
+        )
+        markProgrammaticActionWindow()
+        val path = Path().apply {
+            moveTo(sx, sy)
+            lineTo(ex, ey)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(150L, 900L)))
+            .build()
+        return dispatchGestureAwait(gesture)
+    }
+
+    suspend fun inputTextAtNorm(
+        xNorm: Float?,
+        yNorm: Float?,
+        text: String,
+        targetText: String?,
+        targetViewId: String?,
+        submit: Boolean
+    ): Boolean {
+        markProgrammaticActionWindow(1_400L)
+        if (xNorm != null && yNorm != null) {
+            dispatchTapNorm(xNorm, yNorm)
+            delay(300L)
+        }
+
+        val root = rootInActiveWindow
+        val focusedEditable = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+        val targetNode = focusedEditable ?: if (root != null) {
+            findBestMatchingNode(
+                root = root,
+                targetText = targetText,
+                targetDescription = targetText,
+                targetViewId = targetViewId,
+                requireEditable = true
+            ) ?: findFirstEditableNode(root)
+        } else {
+            null
+        }
+
+        val typedOk = if (targetNode != null) {
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }
+            targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        } else {
+            findAndInputText(
+                targetText = targetText,
+                targetDescription = targetText,
+                targetViewId = targetViewId,
+                inputText = text
+            )
+        }
+
+        if (typedOk && submit) {
+            delay(200L)
+            submitCurrentInput()
+        }
+        return typedOk
+    }
+
     private suspend fun dispatchTapGesture(x: Float, y: Float): Boolean {
+        markProgrammaticActionWindow()
         val path = Path().apply {
             moveTo(x, y)
         }
@@ -725,14 +940,31 @@ class NovaAccessibilityService : AccessibilityService() {
         var onScreenInteractionCue: ((AvatarScreenCue) -> Unit)? = null
 
         @Volatile
+        var onUserPhysicalInteraction: ((String) -> Unit)? = null
+
+        @Volatile
+        var onServiceDisconnectedCallback: (() -> Unit)? = null
+
+        @Volatile
         private var demoRecordingActive: Boolean = false
 
         @Volatile
         private var avatarCueMonitoringEnabled: Boolean = false
 
-        fun updateMonitoringState(demoRecording: Boolean, avatarCuesEnabled: Boolean) {
+        @Volatile
+        private var skydiveHumanTakeoverEnabled: Boolean = false
+
+        @Volatile
+        private var programmaticActionSuppressUntilMs: Long = 0L
+
+        fun updateMonitoringState(
+            demoRecording: Boolean,
+            avatarCuesEnabled: Boolean,
+            skydiveTakeoverEnabled: Boolean = skydiveHumanTakeoverEnabled
+        ) {
             demoRecordingActive = demoRecording
             avatarCueMonitoringEnabled = avatarCuesEnabled
+            skydiveHumanTakeoverEnabled = skydiveTakeoverEnabled
             instance?.applyMonitoringConfig()
         }
     }

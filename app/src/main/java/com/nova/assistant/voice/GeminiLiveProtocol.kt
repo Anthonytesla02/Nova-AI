@@ -47,6 +47,8 @@ object GeminiLiveProtocol {
     const val TOOL_INSPECT_USER_SCREEN = "inspect_user_screen"
     const val TOOL_CHECK_WEATHER = "check_local_weather"
     const val TOOL_MANAGE_NOTES_TASKS = "manage_notes_and_tasks"
+    const val TOOL_SKYDIVE_ACT = "skydive_act_on_screen"
+    const val TOOL_SKYDIVE_ANNOTATE = "skydive_annotate_screen"
 
     const val STANDARD_WS_URL =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -104,7 +106,8 @@ object GeminiLiveProtocol {
         voiceName: String,
         systemInstruction: String,
         enableDeviceTool: Boolean,
-        resumptionHandle: String? = null
+        resumptionHandle: String? = null,
+        enableSkydiveTools: Boolean = false
     ): String {
         val cleanModel = normalizeModelId(modelId)
         val isDedicatedTranslateModel = cleanModel.contains("translate", ignoreCase = true)
@@ -251,6 +254,120 @@ object GeminiLiveProtocol {
                                         }
                                     }
                                 })
+                                if (enableSkydiveTools) {
+                                    add(buildJsonObject {
+                                        put("name", TOOL_SKYDIVE_ACT)
+                                        put(
+                                            "description",
+                                            "Executes a fast normalized 0..1000 coordinate or navigation UI action on the user's live screen during Skydive Co-Pilot mode and returns a fresh visual screenshot."
+                                        )
+                                        put("behavior", "NON_BLOCKING")
+                                        putJsonObject("parameters") {
+                                            put("type", "OBJECT")
+                                            putJsonObject("properties") {
+                                                putJsonObject("action") {
+                                                    put("type", "STRING")
+                                                    put("description", "One of: TAP, DOUBLE_TAP, LONG_PRESS, TYPE_TEXT, SCROLL, SWIPE, OPEN_APP, PRESS_BACK, PRESS_HOME, WAIT")
+                                                }
+                                                putJsonObject("x") {
+                                                    put("type", "NUMBER")
+                                                    put("description", "Normalized horizontal position 0..1000 (left=0, right=1000).")
+                                                }
+                                                putJsonObject("y") {
+                                                    put("type", "NUMBER")
+                                                    put("description", "Normalized vertical position 0..1000 (top=0, bottom=1000).")
+                                                }
+                                                putJsonObject("endX") {
+                                                    put("type", "NUMBER")
+                                                    put("description", "Swipe end X coordinate 0..1000.")
+                                                }
+                                                putJsonObject("endY") {
+                                                    put("type", "NUMBER")
+                                                    put("description", "Swipe end Y coordinate 0..1000.")
+                                                }
+                                                putJsonObject("text") {
+                                                    put("type", "STRING")
+                                                    put("description", "Text to input for TYPE_TEXT.")
+                                                }
+                                                putJsonObject("submit") {
+                                                    put("type", "BOOLEAN")
+                                                    put("description", "Whether to submit/press Search after typing text.")
+                                                }
+                                                putJsonObject("direction") {
+                                                    put("type", "STRING")
+                                                    put("description", "UP, DOWN, LEFT, or RIGHT for SCROLL.")
+                                                }
+                                                putJsonObject("appName") {
+                                                    put("type", "STRING")
+                                                    put("description", "App name for OPEN_APP.")
+                                                }
+                                                putJsonObject("targetText") {
+                                                    put("type", "STRING")
+                                                    put("description", "Visible label or button text near the target for accessibility fallback and safety verification.")
+                                                }
+                                                putJsonObject("caption") {
+                                                    put("type", "STRING")
+                                                    put("description", "Short 3-6 word description shown on the Skydive HUD pill.")
+                                                }
+                                            }
+                                            putJsonArray("required") {
+                                                add(JsonPrimitive("action"))
+                                            }
+                                        }
+                                    })
+                                    add(buildJsonObject {
+                                        put("name", TOOL_SKYDIVE_ANNOTATE)
+                                        put(
+                                            "description",
+                                            "Draws an on-screen visual target ring, highlight box, directional arrow, or teaching callout on top of any Android app to guide the user visually."
+                                        )
+                                        put("behavior", "NON_BLOCKING")
+                                        putJsonObject("parameters") {
+                                            put("type", "OBJECT")
+                                            putJsonObject("properties") {
+                                                putJsonObject("kind") {
+                                                    put("type", "STRING")
+                                                    put("description", "One of: TARGET_RING, BOX_HIGHLIGHT, ARROW_SWIPE, TAP_RIPPLE, TEACH_CALLOUT, CLEAR")
+                                                }
+                                                putJsonObject("x") {
+                                                    put("type", "NUMBER")
+                                                    put("description", "Normalized X coordinate 0..1000.")
+                                                }
+                                                putJsonObject("y") {
+                                                    put("type", "NUMBER")
+                                                    put("description", "Normalized Y coordinate 0..1000.")
+                                                }
+                                                putJsonObject("width") {
+                                                    put("type", "NUMBER")
+                                                    put("description", "Normalized box width 40..920 for BOX_HIGHLIGHT.")
+                                                }
+                                                putJsonObject("height") {
+                                                    put("type", "NUMBER")
+                                                    put("description", "Normalized box height 32..500 for BOX_HIGHLIGHT.")
+                                                }
+                                                putJsonObject("endX") {
+                                                    put("type", "NUMBER")
+                                                    put("description", "Normalized arrow end X 0..1000 for ARROW_SWIPE.")
+                                                }
+                                                putJsonObject("endY") {
+                                                    put("type", "NUMBER")
+                                                    put("description", "Normalized arrow end Y 0..1000 for ARROW_SWIPE.")
+                                                }
+                                                putJsonObject("label") {
+                                                    put("type", "STRING")
+                                                    put("description", "Short on-screen callout text to display next to the highlight.")
+                                                }
+                                                putJsonObject("color") {
+                                                    put("type", "STRING")
+                                                    put("description", "Optional color accent: cyan, emerald, amber, coral, or indigo.")
+                                                }
+                                            }
+                                            putJsonArray("required") {
+                                                add(JsonPrimitive("kind"))
+                                            }
+                                        }
+                                    })
+                                }
                             }
                         })
                     }
@@ -286,6 +403,24 @@ object GeminiLiveProtocol {
         return buildJsonObject {
             putJsonObject("realtimeInput") {
                 put("audioStreamEnd", true)
+            }
+        }.toString()
+    }
+
+    fun buildClientTextTurnFrame(text: String): String {
+        return buildJsonObject {
+            putJsonObject("clientContent") {
+                putJsonArray("turns") {
+                    add(buildJsonObject {
+                        put("role", "user")
+                        putJsonArray("parts") {
+                            add(buildJsonObject {
+                                put("text", text)
+                            })
+                        }
+                    })
+                }
+                put("turnComplete", true)
             }
         }.toString()
     }
@@ -367,6 +502,8 @@ object GeminiLiveProtocol {
                         ?: argMap["question"]
                         ?: argMap["action"]
                         ?: argMap["location"]
+                        ?: argMap["caption"]
+                        ?: argMap["label"]
                         ?: ""
                     LiveToolCall(id = id, name = name, commandArgument = cmd, arguments = argMap)
                 }

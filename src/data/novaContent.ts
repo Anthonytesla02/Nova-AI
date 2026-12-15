@@ -291,6 +291,46 @@ export const PLAYGROUND_SCENARIOS: PlaygroundScenario[] = [
       },
     ],
   },
+  {
+    id: 'skydive-copilot',
+    label: 'Skydive Screen Co-Pilot',
+    prompt:
+      'Watch my screen and walk me through turning on private DNS in Android Settings — pause automatically if I scroll.',
+    modeLabel: 'VoiceSessionMode.SKYDIVE_COPILOT · Gemini Live + SkydiveHudManager',
+    memoryReads: ['Skydive Speed Tier: TURBO (~0.6s)', 'Annotations HUD: ON'],
+    stages: [
+      {
+        id: 'sk-1',
+        stageType: 'STREAM_FRAMES',
+        title: 'Adaptive Continuous Screen Stream',
+        explanation:
+          'SkydiveFrameStreamPolicy streams deduplicated JPEG frames (0..1000 norm space) over Gemini Live BiDi while preserving speech full-duplex.',
+        artifactLabel: 'SkydiveFrameStreamPolicy',
+        artifactValue: 'Turbo stream ~0.6s active / 6s keepalive · Hash deduplication enabled.',
+        avatarMood: 'LISTENING',
+      },
+      {
+        id: 'sk-2',
+        stageType: 'VISUAL_ANNOTATE',
+        title: 'System-Wide Visual Guidance HUD',
+        explanation:
+          'skydive_annotate_screen renders non-blocking TARGET_RING & TEACH_CALLOUT overlays directly over Android Settings via SkydiveHudManager.',
+        artifactLabel: 'SkydiveHudManager',
+        artifactValue: 'TARGET_RING @ (520, 415) -> "Tap Network & Internet"',
+        avatarMood: 'SPEAKING',
+      },
+      {
+        id: 'sk-3',
+        stageType: 'ACT_OR_YIELD',
+        title: 'Hands-Free Control + Human Take-Over',
+        explanation:
+          'Executes skydive_act_on_screen taps with immediate post-action frame capture, yielding automatically if the user touches/scrolls manually or hits a safety checkpoint.',
+        artifactLabel: 'SkydiveSafetyGuard',
+        artifactValue: 'Action verified cleanly · Instant voice & text Steer ready.',
+        avatarMood: 'IDLE',
+      },
+    ],
+  },
 ];
 
 export const MEMORY_LAYERS: MemoryLayerInfo[] = [
@@ -686,7 +726,7 @@ if (last != null &&
     number: '06',
     id: 'security-ci',
     title: 'Security Model, Room v4 DDL, Unit Tests & Codemagic CI/CD',
-    subtitle: 'AES-256-GCM storage, SQLite schema, 11 JVM suites & APK workflows',
+    subtitle: 'AES-256-GCM storage, SQLite schema, 12 JVM suites & APK workflows',
     modules: [
       'SecureKeyStore.kt',
       'NovaDatabase.kt',
@@ -694,7 +734,7 @@ if (last != null &&
       'app/build.gradle.kts',
     ],
     summary:
-      'User API keys are encrypted on device with AES-256-GCM and optional CI BuildConfig injection. Seven Room SQLite tables persist state across explicit MIGRATION_1_2, MIGRATION_2_3, and MIGRATION_3_4 upgrades, verified by 11 JVM unit test suites in Codemagic.',
+      'User API keys are encrypted on device with AES-256-GCM and optional CI BuildConfig injection. Seven Room SQLite tables persist state across explicit MIGRATION_1_2, MIGRATION_2_3, and MIGRATION_3_4 upgrades, verified by 12 JVM unit test suites in Codemagic.',
     howItWorks:
       'SecureKeyStore prioritizes user-encrypted SharedPreferences keys over BuildConfig injection. codemagic.yaml bootstraps Gradle 8.9 wrapper if missing, verifies Sherpa-ONNX 2.0.4 AAR & KWS assets via SHA-256, runs testDebugUnitTest, and builds debug/minified release APKs.',
     highlights: [
@@ -780,6 +820,38 @@ return providerPriority
     .maxByOrNull { it.time }`,
     },
   },
+  {
+    number: '09',
+    id: 'skydive-screen-copilot',
+    title: 'ChatGPT Skydive-Style Live Audio-Visual Screen Co-Pilot',
+    subtitle: 'Continuous adaptive video + voice, visual HUD annotations, mid-task Steer & human take-over',
+    modules: [
+      'SkydiveModels.kt',
+      'SkydiveEngineHelper.kt',
+      'SkydiveHudManager.kt',
+      'NovaAccessibilityService.kt',
+      'GeminiLiveVoiceProvider.kt',
+    ],
+    summary:
+      'Streams the active Android screen into Gemini Live BiDi while maintaining simultaneous voice control, drawing non-blocking visual rings/boxes/arrows over third-party apps, supporting Balanced & Turbo speed tiers, and yielding on user touch.',
+    howItWorks:
+      'SkydiveFrameStreamPolicy deduplicates static screens via CRC32+size hashing, enforces a 6s keepalive, backs off cleanly on Android takeScreenshot throttling, and forces an immediate fresh frame right after skydive_act_on_screen runs. SkydiveHudManager hosts a touch-passthrough Compose annotation overlay paired with a draggable control pill for Pause/Resume, Balanced/Turbo switching, inline text Steer, and Safety Check approvals.',
+    highlights: [
+      'Full-duplex voice + parallel non-blocking skydive_act_on_screen & skydive_annotate_screen tools',
+      'Dual-window overlay draws TARGET_RING, BOX_HIGHLIGHT, ARROW_SWIPE, TAP_RIPPLE & TEACH_CALLOUT',
+      'Automatic user take-over yield (PAUSED_USER_TAKEOVER) plus SkydiveSafetyGuard approval gates',
+    ],
+    codeSnippet: {
+      filename: 'app/src/main/java/com/nova/assistant/domain/SkydiveEngineHelper.kt',
+      language: 'kotlin',
+      code: `val wasSameHash = lastFrameHash == frameHash
+if (!wasSameHash || forceRefresh || keepaliveDue) {
+    lastFrameHash = frameHash
+    lastSentAtMs = nowMs
+    return FrameStreamDecision.SEND_FRAME
+}`,
+    },
+  },
 ];
 
 export function validateEarlyAccessEmail(raw: string): { valid: boolean; message: string } {
@@ -831,14 +903,15 @@ Package: \`com.nova.assistant\` · Kotlin 2.0.21 + Jetpack Compose · Groq + Gem
 
 ## High-Level Data Flow
 \`\`\`text
-MainActivity (5 Tabs + VoiceModeScreen) / NovaOverlayService / WakeWordService ("Hey Nova")
+MainActivity (5 Tabs + VoiceModeScreen) / NovaOverlayService / SkydiveHudManager / WakeWordService
    └──► NovaCoordinator (Single Source of Truth StateFlows)
+          ├── SkydiveEngineHelper & SkydiveHudManager (Adaptive Screen Stream + HUD Overlays + Safety Guard)
           ├── NotesTasksHelper & InstalledAppsResolver (Ordered Tasks, Notes & Keep/Notes Export)
           ├── LocationWeatherService & WeatherFormatter (One-Shot Location + Open-Meteo Cache)
           ├── GeminiLiveVoiceProvider & LiveTurnAutoMuteController (Live Audio + Screen Vision)
           ├── SkillMatcher & OfflineCommandRouter (Zero-Network Routing + SensitiveActionGuard)
           ├── GroqClient & WebResearchTool (/models + 404 Auto-Fallback + DDG/Wikipedia)
-          └── NovaAccessibilityService (Screen Capture JPEG + Weighted Node Match + DemoRecorder)
+          └── NovaAccessibilityService (Continuous Screen Capture + 0..1000 Gestures + DemoRecorder)
 \`\`\`
 
 ---

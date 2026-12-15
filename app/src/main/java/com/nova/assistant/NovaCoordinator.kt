@@ -1,5 +1,6 @@
 package com.nova.assistant
 
+import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -62,27 +63,43 @@ import com.nova.assistant.util.NetworkMonitor
 import com.nova.assistant.util.PermissionHelper
 import com.nova.assistant.domain.LiveAudioOutputMode
 import com.nova.assistant.domain.LiveVoiceState
+import com.nova.assistant.domain.PendingSkydiveApproval
+import com.nova.assistant.domain.ScrollDirection
+import com.nova.assistant.domain.SkydiveActionType
+import com.nova.assistant.domain.SkydiveAnnotation
+import com.nova.assistant.domain.SkydiveAnnotationKind
+import com.nova.assistant.domain.SkydiveEngineHelper
+import com.nova.assistant.domain.SkydiveSafetyGuard
+import com.nova.assistant.domain.SkydiveScreenAction
+import com.nova.assistant.domain.SkydiveSpeedTier
+import com.nova.assistant.domain.SkydiveState
+import com.nova.assistant.domain.SkydiveStatusSnapshot
 import com.nova.assistant.domain.SupportedLanguage
 import com.nova.assistant.domain.TranslatorDetectionState
 import com.nova.assistant.domain.VoiceSessionMode
 import com.nova.assistant.domain.VoiceTranscriptEntry
 import com.nova.assistant.domain.VoiceTranscriptSpeaker
+import com.nova.assistant.skydive.SkydiveHudManager
 import com.nova.assistant.voice.GeminiLiveVoiceProvider
 import com.nova.assistant.voice.LiveScreenVisionResult
 import com.nova.assistant.voice.LiveSessionRequestConfig
 import com.nova.assistant.voice.LiveVoiceForegroundService
 import com.nova.assistant.voice.NovaSpeechRecognizer
 import com.nova.assistant.voice.NovaTextToSpeech
+import com.nova.assistant.voice.SkydiveActionOutcome
+import com.nova.assistant.voice.SkydiveCapturedFrame
 import com.nova.assistant.wakeword.WakeWordManager
 import com.nova.assistant.wakeword.WakeWordSensitivity
 import com.nova.assistant.wakeword.WakeWordService
 import com.nova.assistant.wakeword.WakeWordState
 import com.nova.assistant.wakeword.WakeWordStatusSnapshot
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -93,6 +110,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class NovaCoordinator(
@@ -132,7 +150,34 @@ class NovaCoordinator(
             },
             onManageNotesTasks = { args ->
                 handleManageNotesTasksArgs(args)
+            },
+            onRequestSkydiveFrame = { tier ->
+                captureSkydiveLiveFrame(tier)
+            },
+            onSkydiveFrameStreamStats = { sentDelta, skippedDelta, pkg ->
+                updateSkydiveFrameStats(sentDelta, skippedDelta, pkg)
+            },
+            onExecuteSkydiveAction = { args ->
+                executeSkydiveActionFromTool(args)
+            },
+            onSkydiveAnnotate = { args ->
+                handleSkydiveAnnotateFromTool(args)
             }
+        )
+    }
+
+    val skydiveHudManager: SkydiveHudManager by lazy {
+        SkydiveHudManager(
+            appContext = context,
+            statusFlow = skydiveStatus,
+            annotationsFlow = skydiveAnnotations,
+            pendingApprovalFlow = pendingSkydiveApproval,
+            onTogglePause = { toggleSkydivePause() },
+            onToggleSpeedTier = { toggleSkydiveSpeedTier() },
+            onSteerText = { text -> sendSkydiveTextSteer(text) },
+            onApproveAction = { approvePendingSkydiveAction() },
+            onDeclineAction = { rejectPendingSkydiveAction() },
+            onStopSkydive = { stopSkydiveSession() }
         )
     }
 
@@ -246,6 +291,21 @@ class NovaCoordinator(
     val liveActiveModel: StateFlow<String> = liveVoiceProvider.activeModel
     val isLiveMicMuted: StateFlow<Boolean> = liveVoiceProvider.isMicMuted
     val isLiveAutoMuted: StateFlow<Boolean> = liveVoiceProvider.isAutoMuted
+
+    private val _skydiveStatus = MutableStateFlow(SkydiveStatusSnapshot())
+    val skydiveStatus: StateFlow<SkydiveStatusSnapshot> = _skydiveStatus.asStateFlow()
+
+    private val _skydiveAnnotations = MutableStateFlow<List<SkydiveAnnotation>>(emptyList())
+    val skydiveAnnotations: StateFlow<List<SkydiveAnnotation>> = _skydiveAnnotations.asStateFlow()
+
+    private val _pendingSkydiveApproval = MutableStateFlow<PendingSkydiveApproval?>(null)
+    val pendingSkydiveApproval: StateFlow<PendingSkydiveApproval?> = _pendingSkydiveApproval.asStateFlow()
+
+    @Volatile
+    private var pendingSkydiveApprovalDeferred: CompletableDeferred<Boolean>? = null
+
+    @Volatile
+    private var isHostAppInForeground = true
 
     @Volatile
     private var overlayScreenInteractive = true
@@ -408,7 +468,43 @@ class NovaCoordinator(
             liveVoiceProvider.liveVoiceState.collect { state ->
                 if (state == LiveVoiceState.DISCONNECTED || state == LiveVoiceState.ERROR) {
                     LiveVoiceForegroundService.stop(context)
+                    if (state == LiveVoiceState.DISCONNECTED) {
+                        resetSkydiveUiState()
+                        skydiveHudManager.hideHud()
+                    }
                 }
+            }
+        }
+        scope.launch {
+            settings.collect { s ->
+                val cur = _skydiveStatus.value
+                val newTier = SkydiveSpeedTier.fromRaw(s.skydiveSpeedTier)
+                if (cur.speedTier != newTier || cur.annotationsEnabled != s.skydiveAnnotationsEnabled) {
+                    _skydiveStatus.value = cur.copy(
+                        speedTier = newTier,
+                        annotationsEnabled = s.skydiveAnnotationsEnabled
+                    )
+                    liveVoiceProvider.updateSkydiveRuntimeConfig(newTier)
+                }
+            }
+        }
+        NovaAccessibilityService.onUserPhysicalInteraction = { reason ->
+            if (voiceSessionMode.value == VoiceSessionMode.SKYDIVE_COPILOT &&
+                _skydiveStatus.value.state in setOf(
+                    SkydiveState.WATCHING,
+                    SkydiveState.ACTING,
+                    SkydiveState.GUIDING
+                ) &&
+                !_skydiveStatus.value.isPausedByUser
+            ) {
+                scope.launch {
+                    pauseSkydiveForUserTakeover(reason)
+                }
+            }
+        }
+        NovaAccessibilityService.onServiceDisconnectedCallback = {
+            scope.launch {
+                skydiveHudManager.hideHud()
             }
         }
     }
@@ -465,9 +561,14 @@ class NovaCoordinator(
     private fun syncAccessibilityMonitoring() {
         val demoRecording = demonstrationRecorder.recordingState.value == DemonstrationRecordingState.RECORDING
         val overlayActive = _overlayRunning.value && overlayScreenInteractive
+        val skydiveActive = voiceSessionMode.value == VoiceSessionMode.SKYDIVE_COPILOT &&
+            liveVoiceState.value != LiveVoiceState.DISCONNECTED &&
+            liveVoiceState.value != LiveVoiceState.PAUSED &&
+            !_skydiveStatus.value.isPausedByUser
         NovaAccessibilityService.updateMonitoringState(
             demoRecording = demoRecording,
-            avatarCuesEnabled = demoRecording || overlayActive
+            avatarCuesEnabled = demoRecording || overlayActive,
+            skydiveTakeoverEnabled = skydiveActive
         )
     }
 
@@ -663,10 +764,12 @@ class NovaCoordinator(
     }
 
     fun onHostAppForegrounded() {
+        isHostAppInForeground = true
         wakeWordManager.setAppForeground(true)
         refreshPermissions()
         scope.launch {
             wakeWordManager.ensureStandbyHealthyOnForeground()
+            syncSkydiveHudVisibility()
         }
     }
 
@@ -708,6 +811,7 @@ class NovaCoordinator(
             return
         }
         startLiveSession(mode = mode, resetTranscripts = liveVoiceState.value == LiveVoiceState.DISCONNECTED)
+        scope.launch { syncSkydiveHudVisibility() }
     }
 
     fun closeVoiceMode() {
@@ -777,6 +881,10 @@ class NovaCoordinator(
 
     fun switchVoiceSessionMode(mode: VoiceSessionMode) {
         if (voiceSessionMode.value == mode && liveVoiceState.value != LiveVoiceState.DISCONNECTED) return
+        if (mode != VoiceSessionMode.SKYDIVE_COPILOT) {
+            resetSkydiveUiState()
+            scope.launch { skydiveHudManager.hideHud() }
+        }
         startLiveSession(mode = mode, resetTranscripts = true)
     }
 
@@ -828,14 +936,22 @@ class NovaCoordinator(
     }
 
     fun onHostAppBackgrounded() {
+        isHostAppInForeground = false
         wakeWordManager.setAppForeground(false)
+        if (voiceSessionMode.value == VoiceSessionMode.SKYDIVE_COPILOT &&
+            liveVoiceState.value != LiveVoiceState.DISCONNECTED &&
+            liveVoiceState.value != LiveVoiceState.PAUSED
+        ) {
+            scope.launch { syncSkydiveHudVisibility() }
+        }
         if (wakeWordManager.isHandsFreeWakeSessionActive()) {
             // Preserve hands-free "Hey Nova" Gemini Live sessions running across apps
             return
         }
         val state = liveVoiceState.value
         val canStayAliveAcrossApps = settings.value.keepVoiceActiveInBackground &&
-            voiceSessionMode.value == VoiceSessionMode.COMPANION &&
+            (voiceSessionMode.value == VoiceSessionMode.COMPANION ||
+                voiceSessionMode.value == VoiceSessionMode.SKYDIVE_COPILOT) &&
             (WakeWordService.getActiveService() != null || LiveVoiceForegroundService.isRunning())
         if (canStayAliveAcrossApps && state != LiveVoiceState.DISCONNECTED && state != LiveVoiceState.PAUSED) {
             return
@@ -850,8 +966,13 @@ class NovaCoordinator(
         val modeSnapshot = voiceSessionMode.value
         liveVoiceProvider.endSession()
         LiveVoiceForegroundService.stop(context)
+        resetSkydiveUiState()
+        syncAccessibilityMonitoring()
+        scope.launch { skydiveHudManager.hideHud() }
 
-        if (modeSnapshot == VoiceSessionMode.COMPANION && snapshotTranscripts.isNotEmpty()) {
+        if ((modeSnapshot == VoiceSessionMode.COMPANION || modeSnapshot == VoiceSessionMode.SKYDIVE_COPILOT) &&
+            snapshotTranscripts.isNotEmpty()
+        ) {
             scope.launch {
                 val convId = ensureActiveConversation()
                 val mergedTurns = mutableListOf<Pair<VoiceTranscriptSpeaker, String>>()
@@ -876,11 +997,435 @@ class NovaCoordinator(
                         conversationId = convId,
                         text = recap,
                         isOffline = false,
-                        actionSummary = "Live Voice Session"
+                        actionSummary = if (modeSnapshot == VoiceSessionMode.SKYDIVE_COPILOT) {
+                            "Skydive Co-Pilot Session"
+                        } else {
+                            "Live Voice Session"
+                        }
                     )
                 }
             }
         }
+    }
+
+    // --- ChatGPT Skydive-Style Live Audio-Visual Screen Co-Pilot Controls ---
+
+    fun launchSkydiveOverOtherApps(minimizeNovaUi: Boolean = true) {
+        refreshPermissions()
+        val canWatchOverApps = _permissions.value.accessibilityEnabled
+        val shouldMinimize = minimizeNovaUi && _permissions.value.microphoneGranted && canWatchOverApps
+        _voiceModeOpen.value = !shouldMinimize
+        if (!_permissions.value.microphoneGranted) {
+            pendingStartLiveAfterMicGrant = true
+            _voiceModeOpen.value = true
+            return
+        }
+        startLiveSession(mode = VoiceSessionMode.SKYDIVE_COPILOT, resetTranscripts = false)
+        scope.launch {
+            if (shouldMinimize) {
+                skydiveHudManager.showHudIfPermitted()
+                NovaAccessibilityService.instance?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+            } else if (!minimizeNovaUi && canWatchOverApps) {
+                _voiceModeOpen.value = false
+                skydiveHudManager.showHudIfPermitted()
+            }
+        }
+    }
+
+    fun minimizeVoiceModeToSkydiveOverlay() {
+        _voiceModeOpen.value = false
+        scope.launch {
+            skydiveHudManager.showHudIfPermitted()
+            NovaAccessibilityService.instance?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+        }
+    }
+
+    fun toggleSkydivePause() {
+        if (_skydiveStatus.value.isPausedByUser) {
+            resumeSkydiveFromTakeover()
+        } else {
+            pauseSkydiveForUserTakeover("Paused manually")
+        }
+    }
+
+    fun pauseSkydiveForUserTakeover(reason: String) {
+        pendingSkydiveApprovalDeferred?.complete(false)
+        pendingSkydiveApprovalDeferred = null
+        _pendingSkydiveApproval.value = null
+        liveVoiceProvider.setSkydiveVideoPaused(true)
+        _skydiveStatus.value = _skydiveStatus.value.copy(
+            state = SkydiveState.PAUSED_USER_TAKEOVER,
+            isPausedByUser = true,
+            caption = "$reason — You're in control"
+        )
+        syncAccessibilityMonitoring()
+    }
+
+    fun resumeSkydiveFromTakeover() {
+        liveVoiceProvider.setSkydiveVideoPaused(false)
+        _skydiveStatus.value = _skydiveStatus.value.copy(
+            state = SkydiveState.WATCHING,
+            isPausedByUser = false,
+            caption = "Watching your screen live"
+        )
+        syncAccessibilityMonitoring()
+    }
+
+    fun setSkydiveSpeedTier(tier: SkydiveSpeedTier) {
+        scope.launch {
+            settingsRepository.setSkydiveSpeedTier(tier)
+            liveVoiceProvider.updateSkydiveRuntimeConfig(tier)
+            _skydiveStatus.value = _skydiveStatus.value.copy(speedTier = tier)
+        }
+    }
+
+    fun toggleSkydiveSpeedTier() {
+        val next = if (_skydiveStatus.value.speedTier == SkydiveSpeedTier.BALANCED) {
+            SkydiveSpeedTier.TURBO
+        } else {
+            SkydiveSpeedTier.BALANCED
+        }
+        setSkydiveSpeedTier(next)
+    }
+
+    fun setSkydiveAnnotationsEnabled(enabled: Boolean) {
+        scope.launch {
+            settingsRepository.setSkydiveAnnotationsEnabled(enabled)
+            _skydiveStatus.value = _skydiveStatus.value.copy(annotationsEnabled = enabled)
+            if (!enabled) {
+                _skydiveAnnotations.value = emptyList()
+            }
+        }
+    }
+
+    fun sendSkydiveTextSteer(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        if (_skydiveStatus.value.isPausedByUser) {
+            resumeSkydiveFromTakeover()
+        }
+        liveVoiceProvider.sendTextSteerMessage(clean)
+        _skydiveStatus.value = _skydiveStatus.value.copy(caption = "Redirecting: ${clean.take(48)}")
+    }
+
+    fun approvePendingSkydiveAction() {
+        pendingSkydiveApprovalDeferred?.complete(true)
+        pendingSkydiveApprovalDeferred = null
+        _pendingSkydiveApproval.value = null
+    }
+
+    fun rejectPendingSkydiveAction() {
+        pendingSkydiveApprovalDeferred?.complete(false)
+        pendingSkydiveApprovalDeferred = null
+        _pendingSkydiveApproval.value = null
+        pauseSkydiveForUserTakeover("Action declined")
+    }
+
+    fun stopSkydiveSession() {
+        endLiveVoice()
+        _voiceModeOpen.value = false
+    }
+
+    private fun resetSkydiveUiState() {
+        pendingSkydiveApprovalDeferred?.complete(false)
+        pendingSkydiveApprovalDeferred = null
+        _pendingSkydiveApproval.value = null
+        _skydiveAnnotations.value = emptyList()
+        _skydiveStatus.value = SkydiveStatusSnapshot(
+            state = SkydiveState.INACTIVE,
+            speedTier = SkydiveSpeedTier.fromRaw(settings.value.skydiveSpeedTier),
+            annotationsEnabled = settings.value.skydiveAnnotationsEnabled
+        )
+    }
+
+    private suspend fun syncSkydiveHudVisibility() {
+        val skydiveActive = voiceSessionMode.value == VoiceSessionMode.SKYDIVE_COPILOT &&
+            liveVoiceState.value != LiveVoiceState.DISCONNECTED
+        val shouldShowFloatingHud = skydiveActive && (!_voiceModeOpen.value || !isHostAppInForeground)
+        if (shouldShowFloatingHud) {
+            skydiveHudManager.showHudIfPermitted()
+        } else if (!skydiveActive) {
+            skydiveHudManager.hideHud()
+        } else {
+            // Inside full-screen VoiceModeScreen on foreground: hide pill cleanly so UI isn't duplicated
+            skydiveHudManager.hideHud()
+        }
+    }
+
+    private suspend fun captureSkydiveLiveFrame(tier: SkydiveSpeedTier): SkydiveCapturedFrame? {
+        val accessibility = NovaAccessibilityService.instance ?: return null
+        val captured = accessibility.captureSkydiveFrame(
+            maxDimensionPx = tier.maxDimensionPx,
+            jpegQuality = tier.jpegQuality,
+            includeSummary = false
+        )
+        return SkydiveCapturedFrame(
+            jpegBase64 = captured.visualJpegBase64,
+            frameHash = captured.frameHash,
+            activePackage = captured.activePackage,
+            isRateLimited = captured.isRateLimited,
+            error = captured.screenshotError
+        )
+    }
+
+    private fun updateSkydiveFrameStats(sentDelta: Int, skippedDelta: Int, pkg: String?) {
+        val cur = _skydiveStatus.value
+        val shortPkg = pkg?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: cur.activePackageShort
+        _skydiveStatus.value = cur.copy(
+            framesSent = cur.framesSent + sentDelta,
+            framesSkippedDuplicate = cur.framesSkippedDuplicate + skippedDelta,
+            activePackageShort = shortPkg
+        )
+    }
+
+    private suspend fun executeSkydiveActionFromTool(args: Map<String, String>): SkydiveActionOutcome {
+        val action = SkydiveEngineHelper.parseSkydiveActionArgs(args)
+        if (_skydiveStatus.value.isPausedByUser) {
+            return SkydiveActionOutcome(
+                toolResponseText = "Skydive is paused because the user took manual control. Wait for them to resume or ask you to continue.",
+                noticeLabel = "Paused (user in control)"
+            )
+        }
+
+        val accessibility = NovaAccessibilityService.instance
+            ?: return SkydiveActionOutcome(
+                toolResponseText = "Nova Accessibility Service isn't enabled yet. Ask the user to enable Nova UI Automation in Setup -> Accessibility Service.",
+                noticeLabel = "Accessibility needed"
+            )
+
+        // Human-in-the-loop safety checkpoint on high-stakes targets
+        val safety = SkydiveSafetyGuard.evaluate(action)
+        if (safety.requiresApproval) {
+            val approvalId = "safe_${System.nanoTime()}"
+            val deferred = CompletableDeferred<Boolean>()
+            pendingSkydiveApprovalDeferred?.complete(false)
+            pendingSkydiveApprovalDeferred = deferred
+            _pendingSkydiveApproval.value = PendingSkydiveApproval(
+                id = approvalId,
+                title = safety.title,
+                reason = safety.reason,
+                actionSummary = action.caption ?: action.targetText ?: action.action.name,
+                action = action
+            )
+            _skydiveStatus.value = _skydiveStatus.value.copy(
+                state = SkydiveState.AWAITING_SAFETY_APPROVAL,
+                caption = safety.title
+            )
+            skydiveHudManager.showHudIfPermitted()
+
+            val approved = withTimeoutOrNull(45_000L) { deferred.await() } ?: false
+            _pendingSkydiveApproval.value = null
+            if (pendingSkydiveApprovalDeferred === deferred) {
+                pendingSkydiveApprovalDeferred = null
+            }
+            if (!approved) {
+                _skydiveStatus.value = _skydiveStatus.value.copy(
+                    state = SkydiveState.PAUSED_USER_TAKEOVER,
+                    isPausedByUser = true,
+                    caption = "Waiting on user approval"
+                )
+                return SkydiveActionOutcome(
+                    toolResponseText = "The user did not approve this sensitive action (${safety.title}). Do not retry it unless they explicitly confirm.",
+                    noticeLabel = "Action declined by safety check"
+                )
+            }
+        }
+
+        val caption = action.caption ?: when (action.action) {
+            SkydiveActionType.TAP -> "Tapping ${action.targetText ?: "element"}"
+            SkydiveActionType.DOUBLE_TAP -> "Double-tapping target"
+            SkydiveActionType.LONG_PRESS -> "Long-pressing target"
+            SkydiveActionType.TYPE_TEXT -> "Typing \"${action.text?.take(24).orEmpty()}\""
+            SkydiveActionType.SCROLL -> "Scrolling ${action.direction?.lowercase() ?: "down"}"
+            SkydiveActionType.SWIPE -> "Swiping screen"
+            SkydiveActionType.OPEN_APP -> "Opening ${action.appName ?: "app"}"
+            SkydiveActionType.PRESS_BACK -> "Navigating back"
+            SkydiveActionType.PRESS_HOME -> "Going to Home screen"
+            SkydiveActionType.WAIT -> "Waiting for screen update"
+        }
+
+        _skydiveStatus.value = _skydiveStatus.value.copy(
+            state = SkydiveState.ACTING,
+            caption = caption
+        )
+
+        var success = false
+        var actionDetail = ""
+
+        when (action.action) {
+            SkydiveActionType.TAP -> {
+                if (action.xNorm != null && action.yNorm != null) {
+                    emitEphemeralTapRipple(action.xNorm, action.yNorm, action.caption)
+                    success = accessibility.dispatchTapNorm(action.xNorm, action.yNorm)
+                    actionDetail = "Tapped (${action.xNorm.toInt()}, ${action.yNorm.toInt()})"
+                }
+                if (!success && !action.targetText.isNullOrBlank()) {
+                    accessibility.markProgrammaticActionWindow()
+                    success = accessibility.findAndClick(action.targetText, action.targetText, action.targetViewId)
+                    actionDetail = "Clicked \"${action.targetText}\""
+                }
+            }
+
+            SkydiveActionType.DOUBLE_TAP -> {
+                val x = action.xNorm ?: 500f
+                val y = action.yNorm ?: 500f
+                emitEphemeralTapRipple(x, y, action.caption)
+                success = accessibility.dispatchDoubleTapNorm(x, y)
+                actionDetail = "Double-tapped (${x.toInt()}, ${y.toInt()})"
+            }
+
+            SkydiveActionType.LONG_PRESS -> {
+                val x = action.xNorm ?: 500f
+                val y = action.yNorm ?: 500f
+                emitEphemeralTapRipple(x, y, action.caption)
+                success = accessibility.dispatchLongPressNorm(x, y)
+                actionDetail = "Long-pressed (${x.toInt()}, ${y.toInt()})"
+            }
+
+            SkydiveActionType.TYPE_TEXT -> {
+                val txt = action.text.orEmpty()
+                if (action.xNorm != null && action.yNorm != null) {
+                    emitEphemeralTapRipple(action.xNorm, action.yNorm, "Typing")
+                }
+                success = accessibility.inputTextAtNorm(
+                    xNorm = action.xNorm,
+                    yNorm = action.yNorm,
+                    text = txt,
+                    targetText = action.targetText,
+                    targetViewId = action.targetViewId,
+                    submit = action.submit
+                )
+                actionDetail = "Typed \"$txt\""
+            }
+
+            SkydiveActionType.SCROLL -> {
+                val dir = when (action.direction?.trim()?.uppercase()) {
+                    "UP" -> ScrollDirection.UP
+                    "LEFT" -> ScrollDirection.LEFT
+                    "RIGHT" -> ScrollDirection.RIGHT
+                    else -> ScrollDirection.DOWN
+                }
+                accessibility.markProgrammaticActionWindow()
+                success = accessibility.performScroll(dir)
+                actionDetail = "Scrolled ${dir.name.lowercase()}"
+            }
+
+            SkydiveActionType.SWIPE -> {
+                val sx = action.xNorm ?: 500f
+                val sy = action.yNorm ?: 720f
+                val ex = action.endXNorm ?: sx
+                val ey = action.endYNorm ?: 260f
+                success = accessibility.dispatchSwipeNorm(sx, sy, ex, ey)
+                actionDetail = "Swiped from (${sx.toInt()},${sy.toInt()}) to (${ex.toInt()},${ey.toInt()})"
+            }
+
+            SkydiveActionType.OPEN_APP -> {
+                val resolved = InstalledAppsResolver.resolveApp(context, action.appName, null)
+                if (resolved != null) {
+                    accessibility.markProgrammaticActionWindow(1_500L)
+                    success = runCatching {
+                        context.startActivity(resolved.launchIntent)
+                        true
+                    }.getOrDefault(false)
+                    actionDetail = "Opened ${resolved.label}"
+                    recordFrequentAppUsage(resolved.label, resolved.packageName)
+                } else {
+                    actionDetail = "App \"${action.appName}\" not found"
+                }
+            }
+
+            SkydiveActionType.PRESS_BACK -> {
+                accessibility.markProgrammaticActionWindow()
+                success = accessibility.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                actionDetail = "Pressed Back"
+            }
+
+            SkydiveActionType.PRESS_HOME -> {
+                accessibility.markProgrammaticActionWindow()
+                success = accessibility.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                actionDetail = "Pressed Home"
+            }
+
+            SkydiveActionType.WAIT -> {
+                delay(550L)
+                success = true
+                actionDetail = "Waited briefly"
+            }
+        }
+
+        val tier = _skydiveStatus.value.speedTier
+        delay(tier.postActionDelayMs)
+
+        // Capture fresh visual frame right after action completes so Skydive immediately sees the updated UI
+        val refreshed = accessibility.captureSkydiveFrame(
+            maxDimensionPx = tier.maxDimensionPx,
+            jpegQuality = tier.jpegQuality,
+            includeSummary = true
+        )
+
+        if (!_skydiveStatus.value.isPausedByUser) {
+            _skydiveStatus.value = _skydiveStatus.value.copy(
+                state = SkydiveState.WATCHING,
+                caption = caption,
+                activePackageShort = refreshed.activePackage?.substringAfterLast('.') ?: _skydiveStatus.value.activePackageShort
+            )
+        }
+
+        val toolMsg = buildString {
+            append(if (success) "Succeeded: $actionDetail." else "Action may not have registered: $actionDetail.")
+            if (refreshed.visualJpegBase64 != null) {
+                append(" Fresh live screenshot attached.")
+            }
+            if (!refreshed.screenSummary.isNullOrBlank()) {
+                append("\nActive UI context:\n")
+                append(refreshed.screenSummary.take(1200))
+            }
+        }
+
+        return SkydiveActionOutcome(
+            toolResponseText = toolMsg,
+            freshFrameBase64 = refreshed.visualJpegBase64,
+            noticeLabel = caption
+        )
+    }
+
+    private fun emitEphemeralTapRipple(xNorm: Float, yNorm: Float, label: String?) {
+        val now = System.currentTimeMillis()
+        val ripple = SkydiveAnnotation(
+            id = "ripple_${System.nanoTime()}",
+            kind = SkydiveAnnotationKind.TAP_RIPPLE,
+            xNorm = xNorm,
+            yNorm = yNorm,
+            label = null,
+            accentHex = 0xFF00E5FFL,
+            createdAtMs = now,
+            expiresAtMs = now + 1_100L
+        )
+        val active = _skydiveAnnotations.value.filter { it.expiresAtMs > now }
+        _skydiveAnnotations.value = (active + ripple).takeLast(6)
+    }
+
+    private suspend fun handleSkydiveAnnotateFromTool(args: Map<String, String>): String {
+        val clearAll = args["clear"]?.equals("true", ignoreCase = true) == true ||
+            args["kind"]?.equals("CLEAR", ignoreCase = true) == true
+        if (clearAll) {
+            _skydiveAnnotations.value = emptyList()
+            _skydiveStatus.value = _skydiveStatus.value.copy(state = SkydiveState.WATCHING)
+            return "Cleared on-screen annotations."
+        }
+
+        val now = System.currentTimeMillis()
+        val parsed = SkydiveEngineHelper.parseSkydiveAnnotationArgs(args, now)
+            ?: return "Provide valid normalized x and y coordinates (0..1000) to place a screen highlight."
+
+        val active = _skydiveAnnotations.value.filter { it.expiresAtMs > now }
+        _skydiveAnnotations.value = (active + parsed).takeLast(4)
+        _skydiveStatus.value = _skydiveStatus.value.copy(
+            state = SkydiveState.GUIDING,
+            caption = parsed.label ?: "Guiding on screen"
+        )
+        skydiveHudManager.showHudIfPermitted()
+        return "Highlighted screen at (${parsed.xNorm.toInt()}, ${parsed.yNorm.toInt()})${parsed.label?.let { " with label \"$it\"" }.orEmpty()}."
     }
 
     private suspend fun startLiveSessionFromWakeWord() {
@@ -904,7 +1449,8 @@ class NovaCoordinator(
         settings: NovaSettings,
         mode: VoiceSessionMode
     ) {
-        if (mode != VoiceSessionMode.COMPANION || !settings.keepVoiceActiveInBackground) {
+        val allowsBackground = mode == VoiceSessionMode.COMPANION || mode == VoiceSessionMode.SKYDIVE_COPILOT
+        if (!allowsBackground || !settings.keepVoiceActiveInBackground) {
             LiveVoiceForegroundService.stop(context)
             return
         }
@@ -972,7 +1518,21 @@ class NovaCoordinator(
         scope.launch {
             val s = settingsRepository.settingsFlow.first()
             ensureLiveBackgroundServiceIfNeeded(s, mode)
-            val memorySnapshot = if (mode == VoiceSessionMode.COMPANION) {
+            if (mode == VoiceSessionMode.SKYDIVE_COPILOT) {
+                _skydiveAnnotations.value = emptyList()
+                _pendingSkydiveApproval.value = null
+                _skydiveStatus.value = SkydiveStatusSnapshot(
+                    state = SkydiveState.WATCHING,
+                    speedTier = SkydiveSpeedTier.fromRaw(s.skydiveSpeedTier),
+                    caption = "Streaming screen & voice live",
+                    annotationsEnabled = s.skydiveAnnotationsEnabled
+                )
+            } else {
+                resetSkydiveUiState()
+                skydiveHudManager.hideHud()
+            }
+            syncAccessibilityMonitoring()
+            val memorySnapshot = if (mode == VoiceSessionMode.COMPANION || mode == VoiceSessionMode.SKYDIVE_COPILOT) {
                 buildMemoryPromptSnapshot()
             } else {
                 null
@@ -987,6 +1547,7 @@ class NovaCoordinator(
                 ),
                 resetTranscripts = resetTranscripts
             )
+            syncSkydiveHudVisibility()
         }
     }
 
@@ -994,7 +1555,11 @@ class NovaCoordinator(
         val s = settingsRepository.settingsFlow.first()
         val mode = voiceSessionMode.value
         ensureLiveBackgroundServiceIfNeeded(s, mode)
-        val memorySnapshot = if (mode == VoiceSessionMode.COMPANION) buildMemoryPromptSnapshot() else null
+        val memorySnapshot = if (mode == VoiceSessionMode.COMPANION || mode == VoiceSessionMode.SKYDIVE_COPILOT) {
+            buildMemoryPromptSnapshot()
+        } else {
+            null
+        }
         liveVoiceProvider.updateSessionConfigAndRestart(
             LiveSessionRequestConfig(
                 mode = mode,
@@ -1028,6 +1593,14 @@ class NovaCoordinator(
             liveVoiceProvider.pauseSession("Opened Memory")
             _voiceModeOpen.value = false
             return "Opened your Memory screen in Nova."
+        }
+        if (lower.contains("skydive") ||
+            lower.contains("co-pilot my screen") ||
+            lower.contains("copilot my screen") ||
+            lower.contains("guide me on screen")
+        ) {
+            launchSkydiveOverOtherApps(minimizeNovaUi = permissions.value.accessibilityEnabled)
+            return "Switched to Skydive Co-Pilot mode — I'm watching your screen live with visual guides."
         }
 
         val savedSkills = skillDao.getAllSkillsSnapshot()

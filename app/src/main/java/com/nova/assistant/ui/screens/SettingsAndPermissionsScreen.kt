@@ -75,6 +75,7 @@ import com.nova.assistant.data.preferences.NovaSettings
 import com.nova.assistant.domain.GeminiVoicePreset
 import com.nova.assistant.domain.LiveAudioOutputMode
 import com.nova.assistant.domain.OfflineSpeechStatus
+import com.nova.assistant.domain.SkydiveSpeedTier
 import com.nova.assistant.domain.SupportedLanguage
 import com.nova.assistant.overlay.NovaOverlayService
 import com.nova.assistant.ui.theme.NovaAmber
@@ -1126,6 +1127,64 @@ fun SettingsAndPermissionsScreen(
                             checked = settings.keepVoiceActiveInBackground,
                             onCheckedChange = { enabled ->
                                 coordinator.setKeepVoiceActiveInBackground(enabled)
+                            }
+                        )
+                    }
+
+                    Text(
+                        text = "Skydive Screen Co-Pilot Speed Tier",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = NovaTextPrimary
+                    )
+                    val activeSkydiveTier = SkydiveSpeedTier.fromRaw(settings.skydiveSpeedTier)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                    ) {
+                        SkydiveSpeedTier.entries.forEach { tier ->
+                            val selected = tier == activeSkydiveTier
+                            AssistChip(
+                                onClick = { coordinator.setSkydiveSpeedTier(tier) },
+                                label = {
+                                    Text(
+                                        text = if (tier == SkydiveSpeedTier.TURBO) {
+                                            "Turbo (Fastest · ~0.6s)"
+                                        } else {
+                                            "Balanced (Battery Safe · ~1.0s)"
+                                        },
+                                        color = if (selected) NovaCyan else NovaTextPrimary
+                                    )
+                                },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    containerColor = if (selected) NovaCyan.copy(alpha = 0.14f) else NovaSurfaceElevated
+                                ),
+                                border = BorderStroke(1.dp, if (selected) NovaCyan else NovaSurfaceBorder)
+                            )
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Skydive on-screen visual annotations",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = NovaTextPrimary
+                            )
+                            Text(
+                                text = "Draws target rings, highlight boxes, swipe arrows, and callouts directly over apps while guiding you.",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = NovaTextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = settings.skydiveAnnotationsEnabled,
+                            onCheckedChange = { enabled ->
+                                coordinator.setSkydiveAnnotationsEnabled(enabled)
                             }
                         )
                     }

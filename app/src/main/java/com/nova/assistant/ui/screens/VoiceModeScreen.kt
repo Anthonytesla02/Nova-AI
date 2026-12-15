@@ -33,12 +33,17 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
@@ -47,6 +52,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Visibility
@@ -60,6 +66,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -81,12 +89,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nova.assistant.NovaCoordinator
 import com.nova.assistant.domain.LiveVoiceState
 import com.nova.assistant.domain.NovaAvatarState
+import com.nova.assistant.domain.SkydiveState
 import com.nova.assistant.domain.SupportedLanguage
 import com.nova.assistant.domain.TranslatorDetectionState
 import com.nova.assistant.domain.VoiceSessionMode
@@ -135,7 +145,10 @@ fun VoiceModeScreen(
     val isMicMuted by coordinator.isLiveMicMuted.collectAsState()
     val isAutoMuted by coordinator.isLiveAutoMuted.collectAsState()
     val wakeWordStatus by coordinator.wakeWordStatus.collectAsState()
+    val skydiveStatus by coordinator.skydiveStatus.collectAsState()
+    val pendingSkydiveApproval by coordinator.pendingSkydiveApproval.collectAsState()
 
+    var skydiveSteerDraft by remember { mutableStateOf("") }
     val isEffectivelyMuted = isMicMuted || isAutoMuted
 
     BackHandler {
@@ -186,10 +199,14 @@ fun VoiceModeScreen(
 
     val haloColor = when {
         liveState == LiveVoiceState.ERROR -> NovaCoral
+        pendingSkydiveApproval != null -> NovaAmber
+        skydiveStatus.isPausedByUser && sessionMode == VoiceSessionMode.SKYDIVE_COPILOT -> NovaAmber
         liveState == LiveVoiceState.PAUSED -> NovaAmber
         liveState == LiveVoiceState.SPEAKING -> NovaCyan
         isMicMuted && liveState == LiveVoiceState.LISTENING -> NovaAmber
         isAutoMuted -> NovaIndigo
+        sessionMode == VoiceSessionMode.SKYDIVE_COPILOT &&
+            skydiveStatus.state == SkydiveState.ACTING -> NovaCyan
         liveState == LiveVoiceState.LISTENING -> NovaEmerald
         liveState == LiveVoiceState.CONNECTING ||
             liveState == LiveVoiceState.THINKING ||
@@ -297,7 +314,7 @@ fun VoiceModeScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // Mode Switcher: Conversational Companion | Two-Way Live Translator
+        // Mode Switcher: Companion | Skydive Co-Pilot | Translator
         Surface(
             shape = RoundedCornerShape(14.dp),
             color = NovaSurface,
@@ -307,15 +324,23 @@ fun VoiceModeScreen(
             Row(modifier = Modifier.padding(4.dp)) {
                 ModeSegmentButton(
                     icon = Icons.Default.GraphicEq,
-                    label = "Voice Companion",
+                    label = "Companion",
                     selected = sessionMode == VoiceSessionMode.COMPANION,
                     onClick = { coordinator.switchVoiceSessionMode(VoiceSessionMode.COMPANION) },
                     modifier = Modifier.weight(1f)
                 )
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                ModeSegmentButton(
+                    icon = Icons.Default.Bolt,
+                    label = "Skydive",
+                    selected = sessionMode == VoiceSessionMode.SKYDIVE_COPILOT,
+                    onClick = { coordinator.switchVoiceSessionMode(VoiceSessionMode.SKYDIVE_COPILOT) },
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
                 ModeSegmentButton(
                     icon = Icons.Default.Translate,
-                    label = "Live Translator",
+                    label = "Translate",
                     selected = sessionMode == VoiceSessionMode.LIVE_TRANSLATOR,
                     onClick = { coordinator.switchVoiceSessionMode(VoiceSessionMode.LIVE_TRANSLATOR) },
                     modifier = Modifier.weight(1f)
@@ -323,7 +348,7 @@ fun VoiceModeScreen(
             }
         }
 
-        // Slim Quick Status Strip: Auto-Mute on Pause + Screen Vision + Weather Location
+        // Slim Quick Status Strip: Auto-Mute on Pause + Skydive / Vision / Weather
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -361,7 +386,7 @@ fun VoiceModeScreen(
                 }
             }
 
-            if (sessionMode == VoiceSessionMode.COMPANION) {
+            if (sessionMode == VoiceSessionMode.COMPANION || sessionMode == VoiceSessionMode.SKYDIVE_COPILOT) {
                 val visionReady = permissions.accessibilityEnabled
                 Surface(
                     onClick = {
@@ -395,7 +420,66 @@ fun VoiceModeScreen(
                         )
                     }
                 }
+            }
 
+            if (sessionMode == VoiceSessionMode.SKYDIVE_COPILOT) {
+                Surface(
+                    onClick = { coordinator.toggleSkydiveSpeedTier() },
+                    shape = RoundedCornerShape(12.dp),
+                    color = NovaCyan.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, NovaCyan.copy(alpha = 0.5f))
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Speed,
+                            contentDescription = null,
+                            tint = NovaCyan,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Tier: ${skydiveStatus.speedTier.label}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = NovaCyan,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = { coordinator.setSkydiveAnnotationsEnabled(!skydiveStatus.annotationsEnabled) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (skydiveStatus.annotationsEnabled) NovaEmerald.copy(alpha = 0.14f) else NovaSurface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (skydiveStatus.annotationsEnabled) NovaEmerald.copy(alpha = 0.5f) else NovaSurfaceBorder
+                    )
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Bolt,
+                            contentDescription = null,
+                            tint = if (skydiveStatus.annotationsEnabled) NovaEmerald else NovaTextSecondary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (skydiveStatus.annotationsEnabled) "HUD: ON" else "HUD: OFF",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (skydiveStatus.annotationsEnabled) NovaEmerald else NovaTextSecondary,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            if (sessionMode == VoiceSessionMode.COMPANION) {
                 val locReady = permissions.locationGranted
                 Surface(
                     onClick = {
@@ -451,6 +535,125 @@ fun VoiceModeScreen(
             )
         }
 
+        // Skydive Co-Pilot Cross-App Launch & Live Steer Controls
+        AnimatedVisibility(visible = sessionMode == VoiceSessionMode.SKYDIVE_COPILOT) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = NovaSurface,
+                border = BorderStroke(1.dp, NovaCyan.copy(alpha = 0.4f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp)
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Skydive Live Screen Co-Pilot",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = NovaCyan,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = skydiveStatus.caption.ifBlank {
+                                    "Continuous screen stream + visual guides + hands-free control."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NovaTextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (permissions.accessibilityEnabled) {
+                            Button(
+                                onClick = { coordinator.minimizeVoiceModeToSkydiveOverlay() },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = NovaCyan)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Layers,
+                                    contentDescription = null,
+                                    tint = Color(0xFF04101A),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Watch Over Apps",
+                                    color = Color(0xFF04101A),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedTextField(
+                            value = skydiveSteerDraft,
+                            onValueChange = { skydiveSteerDraft = it },
+                            placeholder = {
+                                Text(
+                                    text = "Steer mid-task (e.g. \"skip that, open settings instead\")",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = NovaTextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(
+                                onSend = {
+                                    if (skydiveSteerDraft.isNotBlank()) {
+                                        coordinator.sendSkydiveTextSteer(skydiveSteerDraft)
+                                        skydiveSteerDraft = ""
+                                    }
+                                }
+                            ),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = NovaTextPrimary,
+                                unfocusedTextColor = NovaTextPrimary,
+                                focusedBorderColor = NovaCyan,
+                                unfocusedBorderColor = NovaSurfaceBorder
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = {
+                                if (skydiveSteerDraft.isNotBlank()) {
+                                    coordinator.sendSkydiveTextSteer(skydiveSteerDraft)
+                                    skydiveSteerDraft = ""
+                                }
+                            },
+                            enabled = skydiveSteerDraft.isNotBlank(),
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(if (skydiveSteerDraft.isNotBlank()) NovaCyan else NovaSurfaceElevated)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send Skydive redirect",
+                                tint = if (skydiveSteerDraft.isNotBlank()) Color(0xFF04101A) else NovaTextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Permission or Auth Gate Banners
         if (!permissions.microphoneGranted) {
             VoiceNoticeCard(
@@ -459,6 +662,15 @@ fun VoiceModeScreen(
                 actionLabel = "Allow Mic",
                 accent = NovaAmber,
                 onAction = onRequestMicrophone,
+                modifier = Modifier.padding(top = 10.dp)
+            )
+        } else if (sessionMode == VoiceSessionMode.SKYDIVE_COPILOT && !permissions.accessibilityEnabled) {
+            VoiceNoticeCard(
+                title = "Enable Accessibility for Skydive",
+                body = "Skydive needs Accessibility Service so Nova can stream your screen, draw guides, and act across other apps.",
+                actionLabel = "Enable",
+                accent = NovaAmber,
+                onAction = { context.startActivity(PermissionHelper.buildAccessibilitySettingsIntent()) },
                 modifier = Modifier.padding(top = 10.dp)
             )
         } else if (!hasGeminiAuth) {
@@ -479,6 +691,49 @@ fun VoiceModeScreen(
                 onAction = onClose,
                 modifier = Modifier.padding(top = 10.dp)
             )
+        }
+
+        pendingSkydiveApproval?.let { approval ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = NovaSurfaceElevated,
+                border = BorderStroke(1.5.dp, NovaAmber),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(12.dp)
+                ) {
+                    Text(
+                        text = approval.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = NovaAmber,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = approval.reason,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = NovaTextPrimary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { coordinator.approvePendingSkydiveAction() },
+                            colors = ButtonDefaults.buttonColors(containerColor = NovaEmerald),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Approve", color = Color(0xFF04101A), fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = { coordinator.rejectPendingSkydiveAction() },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Decline", color = NovaCoral)
+                        }
+                    }
+                }
+            }
         }
 
         errorMessage?.let { err ->
@@ -560,12 +815,17 @@ fun VoiceModeScreen(
                 wakeWordStatus.timeoutPhase == WakeWordTimeoutPhase.PROMPTED_STILL_THERE ||
                     wakeWordStatus.timeoutPhase == WakeWordTimeoutPhase.GRACE_COUNTDOWN ->
                     "Still there? Speak anytime to continue"
+                sessionMode == VoiceSessionMode.SKYDIVE_COPILOT && pendingSkydiveApproval != null ->
+                    "Safety check — confirm action below"
+                sessionMode == VoiceSessionMode.SKYDIVE_COPILOT && skydiveStatus.isPausedByUser ->
+                    "Skydive paused — you're in control"
                 else -> when (liveState) {
                     LiveVoiceState.DISCONNECTED -> "Tap Start to speak with Nova"
                     LiveVoiceState.CONNECTING -> "Connecting to Nova Live..."
                     LiveVoiceState.LISTENING -> when {
                         isMicMuted -> "Mic muted — tap Unmute to speak"
                         isAutoMuted -> "Auto-muted — Nova is replying..."
+                        sessionMode == VoiceSessionMode.SKYDIVE_COPILOT -> "Skydive watching & listening live"
                         sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Listening for either speaker..."
                         else -> "Listening — speak naturally"
                     }
@@ -579,6 +839,7 @@ fun VoiceModeScreen(
                         isMicMuted -> "Nova is speaking (mic muted)"
                         isAutoMuted && sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Interpreting (auto-muted)"
                         isAutoMuted -> "Nova is speaking (auto-muted — tap Interrupt to chime in)"
+                        sessionMode == VoiceSessionMode.SKYDIVE_COPILOT -> "Skydive guiding & speaking"
                         sessionMode == VoiceSessionMode.LIVE_TRANSLATOR -> "Interpreting live..."
                         else -> "Nova is speaking (speak or tap to interrupt)"
                     }
@@ -619,10 +880,13 @@ fun VoiceModeScreen(
                             .padding(16.dp)
                     ) {
                         Text(
-                            text = if (sessionMode == VoiceSessionMode.LIVE_TRANSLATOR) {
-                                "Two-way live translations will appear here as each person speaks."
-                            } else {
-                                "Start speaking anytime — Nova responds conversationally and listens continuously."
+                            text = when (sessionMode) {
+                                VoiceSessionMode.LIVE_TRANSLATOR ->
+                                    "Two-way live translations will appear here as each person speaks."
+                                VoiceSessionMode.SKYDIVE_COPILOT ->
+                                    "Tap 'Watch Over Apps' or speak a task — Skydive streams your screen, highlights UI elements, and acts hands-free."
+                                else ->
+                                    "Start speaking anytime — Nova responds conversationally and listens continuously."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = NovaTextSecondary
@@ -817,21 +1081,22 @@ private fun ModeSegmentButton(
         Row(
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 9.dp)
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = if (selected) NovaCyan else NovaTextSecondary,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(15.dp)
             )
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(5.dp))
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
                 color = if (selected) NovaCyan else NovaTextSecondary,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

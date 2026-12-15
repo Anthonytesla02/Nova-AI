@@ -208,4 +208,50 @@ class GeminiLiveProtocolTest {
             GeminiLiveProtocol.mergeTranscriptChunk("Hello there", "there")
         )
     }
+
+    @Test
+    fun includesSkydiveToolsOnlyWhenEnabledAndBuildsClientTextSteerFrame() {
+        val standardFrame = GeminiLiveProtocol.buildSetupFrame(
+            modelId = "gemini-3.8-live",
+            voiceName = "Zephyr",
+            systemInstruction = "Be helpful.",
+            enableDeviceTool = true,
+            enableSkydiveTools = false
+        )
+        assertFalse(standardFrame.contains(GeminiLiveProtocol.TOOL_SKYDIVE_ACT))
+        assertFalse(standardFrame.contains(GeminiLiveProtocol.TOOL_SKYDIVE_ANNOTATE))
+
+        val skydiveFrame = GeminiLiveProtocol.buildSetupFrame(
+            modelId = "gemini-3.8-live",
+            voiceName = "Zephyr",
+            systemInstruction = "Skydive co-pilot.",
+            enableDeviceTool = true,
+            enableSkydiveTools = true
+        )
+        assertTrue(skydiveFrame.contains(GeminiLiveProtocol.TOOL_SKYDIVE_ACT))
+        assertTrue(skydiveFrame.contains(GeminiLiveProtocol.TOOL_SKYDIVE_ANNOTATE))
+
+        val steerFrame = GeminiLiveProtocol.buildClientTextTurnFrame("Skip that and open Wi-Fi instead")
+        assertTrue(steerFrame.contains("\"clientContent\""))
+        assertTrue(steerFrame.contains("\"turnComplete\":true"))
+        assertTrue(steerFrame.contains("Skip that and open Wi-Fi instead"))
+
+        val coordToolEvents = GeminiLiveProtocol.parseServerMessage(
+            """
+            {
+              "toolCall": {
+                "functionCalls": [
+                  { "id": "sky-1", "name": "skydive_act_on_screen", "args": { "action": "TAP", "x": 520, "y": 310, "caption": "Tap Search" } },
+                  { "id": "sky-2", "name": "skydive_annotate_screen", "args": { "kind": "TARGET_RING", "x": 840, "y": 120, "label": "Menu" } }
+                ]
+              }
+            }
+            """.trimIndent()
+        )
+        val req = coordToolEvents.filterIsInstance<LiveServerEvent.ToolCallRequest>().first()
+        assertEquals("520", req.calls[0].arguments["x"])
+        assertEquals("310", req.calls[0].arguments["y"])
+        assertEquals("Tap Search", req.calls[0].commandArgument)
+        assertEquals("Menu", req.calls[1].commandArgument)
+    }
 }

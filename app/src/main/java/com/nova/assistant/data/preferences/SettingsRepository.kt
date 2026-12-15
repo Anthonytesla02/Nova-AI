@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.nova.assistant.domain.SkydiveSpeedTier
 import com.nova.assistant.wakeword.WakeWordSensitivity
 import com.nova.assistant.wakeword.WakeWordSettings
 import kotlinx.coroutines.flow.Flow
@@ -43,7 +44,9 @@ data class NovaSettings(
     val wakeWordReturnToStandby: Boolean = true,
     val wakeWordSpeakClosingAck: Boolean = true,
     val voiceAutoMuteOnPause: Boolean = true,
-    val keepVoiceActiveInBackground: Boolean = true
+    val keepVoiceActiveInBackground: Boolean = true,
+    val skydiveSpeedTier: String = SkydiveSpeedTier.BALANCED.name,
+    val skydiveAnnotationsEnabled: Boolean = true
 ) {
     fun toWakeWordSettings(): WakeWordSettings {
         return WakeWordSettings(
@@ -113,6 +116,8 @@ class SettingsRepository(private val context: Context) {
         val WAKE_WORD_CLOSING_ACK = booleanPreferencesKey("wake_word_closing_ack")
         val VOICE_AUTO_MUTE_ON_PAUSE = booleanPreferencesKey("voice_auto_mute_on_pause")
         val KEEP_VOICE_ACTIVE_IN_BG = booleanPreferencesKey("keep_voice_active_in_bg")
+        val SKYDIVE_SPEED_TIER = stringPreferencesKey("skydive_speed_tier")
+        val SKYDIVE_ANNOTATIONS_ENABLED = booleanPreferencesKey("skydive_annotations_enabled")
     }
 
     val settingsFlow: Flow<NovaSettings> = context.novaDataStore.data.map { prefs ->
@@ -145,7 +150,9 @@ class SettingsRepository(private val context: Context) {
             wakeWordReturnToStandby = prefs[Keys.WAKE_WORD_RETURN_TO_STANDBY] ?: true,
             wakeWordSpeakClosingAck = prefs[Keys.WAKE_WORD_CLOSING_ACK] ?: true,
             voiceAutoMuteOnPause = prefs[Keys.VOICE_AUTO_MUTE_ON_PAUSE] ?: true,
-            keepVoiceActiveInBackground = prefs[Keys.KEEP_VOICE_ACTIVE_IN_BG] ?: true
+            keepVoiceActiveInBackground = prefs[Keys.KEEP_VOICE_ACTIVE_IN_BG] ?: true,
+            skydiveSpeedTier = SkydiveSpeedTier.fromRaw(prefs[Keys.SKYDIVE_SPEED_TIER]).name,
+            skydiveAnnotationsEnabled = prefs[Keys.SKYDIVE_ANNOTATIONS_ENABLED] ?: true
         )
     }
 
@@ -269,5 +276,13 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setKeepVoiceActiveInBackground(enabled: Boolean) {
         context.novaDataStore.edit { it[Keys.KEEP_VOICE_ACTIVE_IN_BG] = enabled }
+    }
+
+    suspend fun setSkydiveSpeedTier(tier: SkydiveSpeedTier) {
+        context.novaDataStore.edit { it[Keys.SKYDIVE_SPEED_TIER] = tier.name }
+    }
+
+    suspend fun setSkydiveAnnotationsEnabled(enabled: Boolean) {
+        context.novaDataStore.edit { it[Keys.SKYDIVE_ANNOTATIONS_ENABLED] = enabled }
     }
 }

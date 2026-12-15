@@ -47,6 +47,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -348,6 +349,10 @@ class NovaOverlayService : Service() {
                             startActivity(openIntent)
                             setExpanded(false)
                         },
+                        onLaunchSkydive = {
+                            coordinator.launchSkydiveOverOtherApps(minimizeNovaUi = false)
+                            setExpanded(false)
+                        },
                         onLaunchLiveVoice = {
                             val attachActive = coordinator.wakeWordManager.isHandsFreeWakeSessionActive()
                             val openIntent = Intent(this@NovaOverlayService, MainActivity::class.java).apply {
@@ -532,6 +537,7 @@ private fun NovaOverlayContent(
     onMinimize: () -> Unit,
     onCloseOverlay: () -> Unit,
     onOpenFullApp: () -> Unit,
+    onLaunchSkydive: () -> Unit,
     onLaunchLiveVoice: () -> Unit,
     onDrag: (Float, Float) -> Unit
 ) {
@@ -667,6 +673,14 @@ private fun NovaOverlayContent(
                             modifier = Modifier.size(18.dp)
                         )
                     }
+                }
+                IconButton(onClick = onLaunchSkydive, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = Icons.Default.Bolt,
+                        contentDescription = "Launch Skydive Screen Co-Pilot",
+                        tint = NovaEmerald,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
                 IconButton(onClick = onLaunchLiveVoice, modifier = Modifier.size(32.dp)) {
                     Icon(
