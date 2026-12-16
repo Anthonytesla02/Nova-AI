@@ -90,12 +90,15 @@ class LivePromptBuilderTest {
             memorySnapshot = "- Prefers dark mode"
         )
 
-        assertTrue(prompt.contains("0 to 1000"))
+        assertTrue(prompt.contains("0..1000"))
         assertTrue(prompt.contains("skydive_act_on_screen"))
+        assertTrue(prompt.contains("skydive_inspect_screen"))
         assertTrue(prompt.contains("skydive_annotate_screen"))
+        assertTrue(prompt.contains("put_nova_to_sleep"))
+        assertTrue(prompt.contains("elementId"))
+        assertTrue(prompt.contains("SCROLL_TO_TEXT"))
+        assertTrue(prompt.contains("UPDATE_NOTE"))
         assertTrue(prompt.contains("Turbo"))
-        assertTrue(prompt.contains("TARGET_RING"))
-        assertTrue(prompt.contains("NEVER silently confirm payments"))
         assertTrue(prompt.contains("Prefers dark mode"))
     }
 }

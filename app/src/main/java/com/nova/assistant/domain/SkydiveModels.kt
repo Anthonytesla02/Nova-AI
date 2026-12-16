@@ -10,6 +10,43 @@ enum class SkydiveState {
     ERROR
 }
 
+enum class SkydiveCursorPhase {
+    HIDDEN,
+    IDLE,
+    MOVING,
+    CLICKING,
+    DOUBLE_CLICKING,
+    LONG_PRESSING,
+    DRAGGING,
+    TYPING
+}
+
+data class SkydiveCursorState(
+    val visible: Boolean = false,
+    val xNorm: Float = 500f,
+    val yNorm: Float = 520f,
+    val dragStartXNorm: Float? = null,
+    val dragStartYNorm: Float? = null,
+    val phase: SkydiveCursorPhase = SkydiveCursorPhase.HIDDEN,
+    val label: String? = null,
+    val actionToken: Long = 0L
+)
+
+data class SkydiveUiElement(
+    val id: Int,
+    val label: String,
+    val role: String,
+    val viewId: String? = null,
+    val xNorm: Float,
+    val yNorm: Float,
+    val widthNorm: Float = 0f,
+    val heightNorm: Float = 0f,
+    val isClickable: Boolean = false,
+    val isEditable: Boolean = false,
+    val isScrollable: Boolean = false,
+    val isFocused: Boolean = false
+)
+
 enum class SkydiveSpeedTier(
     val label: String,
     val description: String,
@@ -24,16 +61,16 @@ enum class SkydiveSpeedTier(
         description = "Adaptive ~1 FPS stream with static-screen backoff to save battery and bandwidth.",
         minFrameIntervalMs = 1_000L,
         idleBackoffMaxMs = 2_400L,
-        postActionDelayMs = 580L,
+        postActionDelayMs = 460L,
         maxDimensionPx = 768,
         jpegQuality = 62
     ),
     TURBO(
         label = "Turbo",
         description = "Fastest screen feedback (~1.6 FPS active) for rapid hands-free Android co-pilot tasks.",
-        minFrameIntervalMs = 620L,
+        minFrameIntervalMs = 600L,
         idleBackoffMaxMs = 1_400L,
-        postActionDelayMs = 450L,
+        postActionDelayMs = 340L,
         maxDimensionPx = 840,
         jpegQuality = 64
     );
@@ -89,6 +126,7 @@ enum class SkydiveActionType {
     LONG_PRESS,
     TYPE_TEXT,
     SCROLL,
+    SCROLL_TO_TEXT,
     SWIPE,
     OPEN_APP,
     PRESS_BACK,
@@ -99,13 +137,14 @@ enum class SkydiveActionType {
         fun fromRaw(raw: String?): SkydiveActionType {
             val clean = raw?.trim()?.uppercase()?.replace('-', '_')?.replace(' ', '_') ?: return WAIT
             return when (clean) {
-                "TAP", "CLICK", "PRESS" -> TAP
+                "TAP", "CLICK", "PRESS", "SELECT" -> TAP
                 "DOUBLE_TAP", "DOUBLETAP", "DOUBLE_CLICK" -> DOUBLE_TAP
                 "LONG_PRESS", "LONGPRESS", "HOLD" -> LONG_PRESS
-                "TYPE", "TYPE_TEXT", "INPUT", "INPUT_TEXT" -> TYPE_TEXT
-                "SCROLL" -> SCROLL
+                "TYPE", "TYPE_TEXT", "INPUT", "INPUT_TEXT", "WRITE", "ENTER_TEXT" -> TYPE_TEXT
+                "SCROLL", "LONG_SCROLL" -> SCROLL
+                "SCROLL_TO_TEXT", "SCROLL_UNTIL", "FIND_TEXT", "FIND_ON_SCREEN" -> SCROLL_TO_TEXT
                 "SWIPE", "DRAG" -> SWIPE
-                "OPEN_APP", "LAUNCH_APP", "APP" -> OPEN_APP
+                "OPEN_APP", "LAUNCH_APP", "APP", "LAUNCH" -> OPEN_APP
                 "BACK", "PRESS_BACK", "GO_BACK" -> PRESS_BACK
                 "HOME", "PRESS_HOME", "GO_HOME" -> PRESS_HOME
                 else -> WAIT
@@ -116,6 +155,7 @@ enum class SkydiveActionType {
 
 data class SkydiveScreenAction(
     val action: SkydiveActionType,
+    val elementId: Int? = null,
     val xNorm: Float? = null,
     val yNorm: Float? = null,
     val endXNorm: Float? = null,
@@ -123,10 +163,15 @@ data class SkydiveScreenAction(
     val text: String? = null,
     val appName: String? = null,
     val direction: String? = null,
+    val distance: String? = null,
+    val repeat: Int = 1,
     val targetText: String? = null,
     val targetViewId: String? = null,
     val caption: String? = null,
-    val submit: Boolean = false
+    val submit: Boolean = false,
+    val append: Boolean = false,
+    val replace: Boolean = false,
+    val stepsJson: String? = null
 )
 
 data class PendingSkydiveApproval(
@@ -145,5 +190,6 @@ data class SkydiveStatusSnapshot(
     val framesSent: Int = 0,
     val framesSkippedDuplicate: Int = 0,
     val isPausedByUser: Boolean = false,
-    val annotationsEnabled: Boolean = true
+    val annotationsEnabled: Boolean = true,
+    val cursorEnabled: Boolean = true
 )

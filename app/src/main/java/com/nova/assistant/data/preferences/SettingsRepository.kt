@@ -46,12 +46,15 @@ data class NovaSettings(
     val voiceAutoMuteOnPause: Boolean = true,
     val keepVoiceActiveInBackground: Boolean = true,
     val skydiveSpeedTier: String = SkydiveSpeedTier.BALANCED.name,
-    val skydiveAnnotationsEnabled: Boolean = true
+    val skydiveAnnotationsEnabled: Boolean = true,
+    val skydiveCursorEnabled: Boolean = true,
+    val voiceSleepPhrase: String = WakeWordSettings.DEFAULT_SLEEP_PHRASE
 ) {
     fun toWakeWordSettings(): WakeWordSettings {
         return WakeWordSettings(
             enabled = wakeWordEnabled,
             wakePhrase = wakeWordPhrase.trim().ifEmpty { WakeWordSettings.DEFAULT_WAKE_PHRASE },
+            sleepPhrase = voiceSleepPhrase.trim().ifEmpty { WakeWordSettings.DEFAULT_SLEEP_PHRASE },
             sensitivity = WakeWordSensitivity.fromRaw(wakeWordSensitivity),
             cooldownMs = wakeWordCooldownMs.coerceIn(1_000L, 12_000L),
             conversationTimeoutSec = wakeWordConversationTimeoutSec.coerceIn(
@@ -118,6 +121,8 @@ class SettingsRepository(private val context: Context) {
         val KEEP_VOICE_ACTIVE_IN_BG = booleanPreferencesKey("keep_voice_active_in_bg")
         val SKYDIVE_SPEED_TIER = stringPreferencesKey("skydive_speed_tier")
         val SKYDIVE_ANNOTATIONS_ENABLED = booleanPreferencesKey("skydive_annotations_enabled")
+        val SKYDIVE_CURSOR_ENABLED = booleanPreferencesKey("skydive_cursor_enabled")
+        val VOICE_SLEEP_PHRASE = stringPreferencesKey("voice_sleep_phrase")
     }
 
     val settingsFlow: Flow<NovaSettings> = context.novaDataStore.data.map { prefs ->
@@ -152,7 +157,9 @@ class SettingsRepository(private val context: Context) {
             voiceAutoMuteOnPause = prefs[Keys.VOICE_AUTO_MUTE_ON_PAUSE] ?: true,
             keepVoiceActiveInBackground = prefs[Keys.KEEP_VOICE_ACTIVE_IN_BG] ?: true,
             skydiveSpeedTier = SkydiveSpeedTier.fromRaw(prefs[Keys.SKYDIVE_SPEED_TIER]).name,
-            skydiveAnnotationsEnabled = prefs[Keys.SKYDIVE_ANNOTATIONS_ENABLED] ?: true
+            skydiveAnnotationsEnabled = prefs[Keys.SKYDIVE_ANNOTATIONS_ENABLED] ?: true,
+            skydiveCursorEnabled = prefs[Keys.SKYDIVE_CURSOR_ENABLED] ?: true,
+            voiceSleepPhrase = prefs[Keys.VOICE_SLEEP_PHRASE] ?: WakeWordSettings.DEFAULT_SLEEP_PHRASE
         )
     }
 
@@ -284,5 +291,14 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setSkydiveAnnotationsEnabled(enabled: Boolean) {
         context.novaDataStore.edit { it[Keys.SKYDIVE_ANNOTATIONS_ENABLED] = enabled }
+    }
+
+    suspend fun setSkydiveCursorEnabled(enabled: Boolean) {
+        context.novaDataStore.edit { it[Keys.SKYDIVE_CURSOR_ENABLED] = enabled }
+    }
+
+    suspend fun setVoiceSleepPhrase(phrase: String) {
+        val clean = phrase.trim().ifEmpty { WakeWordSettings.DEFAULT_SLEEP_PHRASE }
+        context.novaDataStore.edit { it[Keys.VOICE_SLEEP_PHRASE] = clean }
     }
 }

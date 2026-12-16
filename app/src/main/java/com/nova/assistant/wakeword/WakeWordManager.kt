@@ -668,6 +668,124 @@ class WakeWordManager(
         }
     }
 
+    /**
+     * Triggered immediately when the user speaks a sleep phrase ("Nova sleep", "Sleep Nova", etc.)
+     * or taps the Sleep icon. Stops active live voice & screen processing cleanly and hands off
+     * to ultra-low-power offline "Hey Nova" wake-word standby (if enabled & permitted).
+     */
+    fun enterVoiceSleepMode(spokenConfirmation: Boolean = true) {
+        if (!isEndingConversation.compareAndSet(false, true)) return
+        timeoutMonitorJob?.cancel()
+        timeoutController.stopMonitoring()
+        handsFreeWakeSessionActive = false
+        manualExternalVoiceActive = false
+        isConnectingLiveFromWake = false
+
+        scope.launch {
+            try {
+                // Immediately terminate cloud audio/video stream so zero background processing continues
+                endLiveConversation()
+                audioProcessor.suppressForMs(2_600L)
+
+                if (spokenConfirmation) {
+                    playSleepChime()
+                }
+                delay(180L)
+
+                val ww = settingsRepository.settingsFlow.first().toWakeWordSettings()
+                latestSettings = ww
+                val canStandby = ww.enabled &&
+                    PermissionHelper.isMicrophoneGranted(context) &&
+                    wakeWordEngine.areModelAssetsAvailable()
+
+                if (canStandby) {
+                    updateStatus {
+                        copy(
+                            state = WakeWordState.RETURNING_TO_STANDBY,
+                            errorMessage = null,
+                            statusMessage = "Sleeping · Say \"${ww.wakePhrase}\" to wake",
+                            timeoutPhase = WakeWordTimeoutPhase.NONE
+                        )
+                    }
+                    val activeService = WakeWordService.getActiveService()
+                    if (activeService != null) {
+                        activeService.startOrResumeCapture()
+                    } else {
+                        val started = WakeWordService.startStandby(context)
+                        if (started.isFailure) {
+                            onServiceError(
+                                started.exceptionOrNull()?.localizedMessage
+                                    ?: "Could not arm wake-word standby while sleeping."
+                            )
+                        }
+                    }
+                    updateStatus {
+                        copy(
+                            statusMessage = "Sleeping · Say \"${ww.wakePhrase}\" to wake"
+                        )
+                    }
+                } else {
+                    WakeWordService.stopStandby(context)
+                    updateStatus {
+                        copy(
+                            state = WakeWordState.DISABLED,
+                            errorMessage = null,
+                            statusMessage = "Sleeping (standby off — tap mic or enable \"Hey Nova\" to wake)",
+                            timeoutPhase = WakeWordTimeoutPhase.NONE,
+                            serviceRunning = false,
+                            micHardwareReleased = true
+                        )
+                    }
+                }
+            } finally {
+                isEndingConversation.set(false)
+            }
+        }
+    }
+
+    private suspend fun playSleepChime() = withContext(Dispatchers.IO) {
+        val sampleRate = 24_000
+        val durationSamples = sampleRate / 5 // ~200 ms gentle descending two-note chime
+        val samples = ShortArray(durationSamples)
+        val half = durationSamples / 2
+        for (i in 0 until durationSamples) {
+            val freq = if (i < half) 659.25 else 440.0
+            val localIdx = if (i < half) i else (i - half)
+            val env = sin((localIdx.toDouble() / half) * PI)
+            samples[i] = (sin(2.0 * PI * freq * i / sampleRate) * 6200.0 * env).toInt().toShort()
+        }
+        var track: AudioTrack? = null
+        try {
+            track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(sampleRate)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(samples.size * 2)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            track.write(samples, 0, samples.size)
+            track.play()
+            delay(220L)
+        } catch (_: Throwable) {
+            // Chime playback is best-effort
+        } finally {
+            runCatching {
+                track?.stop()
+                track?.release()
+            }
+        }
+    }
+
     private fun handleLiveVoiceSessionEnded() {
         timeoutMonitorJob?.cancel()
         timeoutController.stopMonitoring()

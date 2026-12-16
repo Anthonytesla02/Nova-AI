@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
@@ -366,6 +367,54 @@ fun WakeWordSettingsSection(
                     if (settings.wakeWordEnabled && wakeStatus.state == WakeWordState.DISABLED) {
                         OutlinedButton(onClick = { coordinator.toggleWakeWordStandby(true) }) {
                             Text("Start Standby", color = NovaEmerald)
+                        }
+                    }
+                }
+
+                // Voice-Activated Sleep Mode Phrase
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.DarkMode,
+                            contentDescription = null,
+                            tint = NovaIndigo,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Voice Sleep Phrase: \"${settings.voiceSleepPhrase}\"",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = NovaTextPrimary,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                    Text(
+                        text = "Say \"Nova sleep\" or \"Sleep Nova\" anytime mid-conversation to stop active listening and return to offline \"Hey Nova\" standby.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NovaTextSecondary
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                    ) {
+                        val sleepPresets = listOf("Nova sleep", "Sleep Nova", "Go to sleep Nova")
+                        sleepPresets.forEach { phrase ->
+                            val selected = settings.voiceSleepPhrase.equals(phrase, ignoreCase = true)
+                            AssistChip(
+                                onClick = { coordinator.setVoiceSleepPhrase(phrase) },
+                                label = {
+                                    Text(
+                                        text = "\"$phrase\"",
+                                        color = if (selected) NovaCyan else NovaTextPrimary
+                                    )
+                                },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    containerColor = if (selected) NovaCyan.copy(alpha = 0.14f) else NovaSurfaceElevated
+                                ),
+                                border = BorderStroke(1.dp, if (selected) NovaCyan else NovaSurfaceBorder)
+                            )
                         }
                     }
                 }

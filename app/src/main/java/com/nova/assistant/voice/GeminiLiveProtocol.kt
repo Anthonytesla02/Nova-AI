@@ -48,7 +48,9 @@ object GeminiLiveProtocol {
     const val TOOL_CHECK_WEATHER = "check_local_weather"
     const val TOOL_MANAGE_NOTES_TASKS = "manage_notes_and_tasks"
     const val TOOL_SKYDIVE_ACT = "skydive_act_on_screen"
+    const val TOOL_SKYDIVE_INSPECT = "skydive_inspect_screen"
     const val TOOL_SKYDIVE_ANNOTATE = "skydive_annotate_screen"
+    const val TOOL_PUT_NOVA_TO_SLEEP = "put_nova_to_sleep"
 
     const val STANDARD_WS_URL =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -218,7 +220,7 @@ object GeminiLiveProtocol {
                                     put("name", TOOL_MANAGE_NOTES_TASKS)
                                     put(
                                         "description",
-                                        "Creates, queries by position number or title, completes, deletes, or exports tasks and notes in Nova's persistent database or an external notes app."
+                                        "Creates, updates in-place, appends to, reads, queries by position number or title, completes, deletes, or exports tasks and notes in Nova's persistent database or an external notes app. Always use UPDATE_NOTE or APPEND_NOTE to edit an existing note instead of creating a duplicate."
                                     )
                                     put("behavior", "NON_BLOCKING")
                                     putJsonObject("parameters") {
@@ -226,7 +228,7 @@ object GeminiLiveProtocol {
                                         putJsonObject("properties") {
                                             putJsonObject("action") {
                                                 put("type", "STRING")
-                                                put("description", "One of: ADD_TASKS, ADD_NOTE, GET_TASK, LIST_TASKS, LIST_NOTES, COMPLETE_TASK, DELETE_TASK, SHARE_EXTERNAL")
+                                                put("description", "One of: ADD_TASKS, ADD_NOTE, UPDATE_NOTE, APPEND_NOTE, GET_NOTE, DELETE_NOTE, GET_TASK, LIST_TASKS, LIST_NOTES, COMPLETE_TASK, DELETE_TASK, SHARE_EXTERNAL")
                                             }
                                             putJsonObject("items") {
                                                 put("type", "STRING")
@@ -234,15 +236,23 @@ object GeminiLiveProtocol {
                                             }
                                             putJsonObject("title") {
                                                 put("type", "STRING")
-                                                put("description", "Note title or target task text.")
+                                                put("description", "Existing note title/query (for UPDATE_NOTE/APPEND_NOTE/GET_NOTE/DELETE_NOTE), new note title, or target task text.")
+                                            }
+                                            putJsonObject("newTitle") {
+                                                put("type", "STRING")
+                                                put("description", "Optional replacement title when renaming a note in UPDATE_NOTE.")
                                             }
                                             putJsonObject("content") {
                                                 put("type", "STRING")
-                                                put("description", "Note body text for ADD_NOTE.")
+                                                put("description", "Note body text for ADD_NOTE, UPDATE_NOTE, or text to append for APPEND_NOTE.")
+                                            }
+                                            putJsonObject("append") {
+                                                put("type", "BOOLEAN")
+                                                put("description", "If true during UPDATE_NOTE, appends content onto the existing note instead of replacing it.")
                                             }
                                             putJsonObject("index") {
                                                 put("type", "STRING")
-                                                put("description", "1-based task number (e.g. '3' for third task, or '-1' for last task).")
+                                                put("description", "1-based task or note number (e.g. '3' for third task, '1' for newest note, or '-1' for last/latest).")
                                             }
                                             putJsonObject("appName") {
                                                 put("type", "STRING")
@@ -254,28 +264,63 @@ object GeminiLiveProtocol {
                                         }
                                     }
                                 })
+                                add(buildJsonObject {
+                                    put("name", TOOL_PUT_NOVA_TO_SLEEP)
+                                    put(
+                                        "description",
+                                        "Immediately puts Nova into low-power Sleep Mode, stopping active listening and screen streaming until the user speaks the wake word again (e.g. when user says 'Nova sleep', 'Sleep Nova', or 'Go to sleep')."
+                                    )
+                                    putJsonObject("parameters") {
+                                        put("type", "OBJECT")
+                                        putJsonObject("properties") {
+                                            putJsonObject("reason") {
+                                                put("type", "STRING")
+                                                put("description", "Brief reason, e.g. 'User said Nova sleep'.")
+                                            }
+                                        }
+                                    }
+                                })
                                 if (enableSkydiveTools) {
+                                    add(buildJsonObject {
+                                        put("name", TOOL_SKYDIVE_INSPECT)
+                                        put(
+                                            "description",
+                                            "Captures a fresh screenshot AND a complete indexed interactive UI element map ([id] Role \"label\" @(x,y)) of all visible buttons, FABs, inputs, and prices on the current Android screen. Call this whenever you need exact element IDs before clicking or typing."
+                                        )
+                                        putJsonObject("parameters") {
+                                            put("type", "OBJECT")
+                                            putJsonObject("properties") {
+                                                putJsonObject("reason") {
+                                                    put("type", "STRING")
+                                                    put("description", "Optional brief note of what you are looking for on screen.")
+                                                }
+                                            }
+                                        }
+                                    })
                                     add(buildJsonObject {
                                         put("name", TOOL_SKYDIVE_ACT)
                                         put(
                                             "description",
-                                            "Executes a fast normalized 0..1000 coordinate or navigation UI action on the user's live screen during Skydive Co-Pilot mode and returns a fresh visual screenshot."
+                                            "Moves Nova's visible AI mouse cursor and executes a direct UI interaction (or a fast sequential batch via `steps`) on ANY Android app, then waits for the UI to settle and returns a fresh screenshot + updated indexed UI element map so you can immediately continue the next step of a multi-step goal."
                                         )
-                                        put("behavior", "NON_BLOCKING")
                                         putJsonObject("parameters") {
                                             put("type", "OBJECT")
                                             putJsonObject("properties") {
                                                 putJsonObject("action") {
                                                     put("type", "STRING")
-                                                    put("description", "One of: TAP, DOUBLE_TAP, LONG_PRESS, TYPE_TEXT, SCROLL, SWIPE, OPEN_APP, PRESS_BACK, PRESS_HOME, WAIT")
+                                                    put("description", "One of: TAP, DOUBLE_TAP, LONG_PRESS, TYPE_TEXT, SCROLL, SCROLL_TO_TEXT, SWIPE, OPEN_APP, PRESS_BACK, PRESS_HOME, WAIT")
+                                                }
+                                                putJsonObject("elementId") {
+                                                    put("type", "NUMBER")
+                                                    put("description", "Preferred: 1-based [id] from the latest indexed interactive UI element map for pinpoint direct clicking or typing.")
                                                 }
                                                 putJsonObject("x") {
                                                     put("type", "NUMBER")
-                                                    put("description", "Normalized horizontal position 0..1000 (left=0, right=1000).")
+                                                    put("description", "Normalized horizontal position 0..1000 (left=0, right=1000). Used if elementId is omitted.")
                                                 }
                                                 putJsonObject("y") {
                                                     put("type", "NUMBER")
-                                                    put("description", "Normalized vertical position 0..1000 (top=0, bottom=1000).")
+                                                    put("description", "Normalized vertical position 0..1000 (top=0, bottom=1000). Used if elementId is omitted.")
                                                 }
                                                 putJsonObject("endX") {
                                                     put("type", "NUMBER")
@@ -287,27 +332,51 @@ object GeminiLiveProtocol {
                                                 }
                                                 putJsonObject("text") {
                                                     put("type", "STRING")
-                                                    put("description", "Text to input for TYPE_TEXT.")
+                                                    put("description", "Text to type for TYPE_TEXT.")
                                                 }
                                                 putJsonObject("submit") {
                                                     put("type", "BOOLEAN")
-                                                    put("description", "Whether to submit/press Search after typing text.")
+                                                    put("description", "Whether to press Search/Enter after TYPE_TEXT.")
+                                                }
+                                                putJsonObject("append") {
+                                                    put("type", "BOOLEAN")
+                                                    put("description", "For TYPE_TEXT: true to append onto existing text in a note/editor instead of replacing it.")
+                                                }
+                                                putJsonObject("replace") {
+                                                    put("type", "BOOLEAN")
+                                                    put("description", "For TYPE_TEXT: true to select-all and replace existing text.")
                                                 }
                                                 putJsonObject("direction") {
                                                     put("type", "STRING")
-                                                    put("description", "UP, DOWN, LEFT, or RIGHT for SCROLL.")
+                                                    put("description", "UP, DOWN, LEFT, or RIGHT for SCROLL or SCROLL_TO_TEXT.")
+                                                }
+                                                putJsonObject("distance") {
+                                                    put("type", "STRING")
+                                                    put("description", "Scroll stroke length: short, medium, long, or page (use 'long' or 'page' for big scrolls).")
+                                                }
+                                                putJsonObject("repeat") {
+                                                    put("type", "NUMBER")
+                                                    put("description", "Number of scroll strokes (1 to 6) for long scrolling, or max scrolls for SCROLL_TO_TEXT.")
                                                 }
                                                 putJsonObject("appName") {
                                                     put("type", "STRING")
-                                                    put("description", "App name for OPEN_APP.")
+                                                    put("description", "App name for OPEN_APP (e.g., 'Chrome', 'Samsung Notes', 'Keep Notes', 'Settings').")
                                                 }
                                                 putJsonObject("targetText") {
                                                     put("type", "STRING")
-                                                    put("description", "Visible label or button text near the target for accessibility fallback and safety verification.")
+                                                    put("description", "Visible button/icon label or target text to find & click/type, or text to search for in SCROLL_TO_TEXT.")
+                                                }
+                                                putJsonObject("targetViewId") {
+                                                    put("type", "STRING")
+                                                    put("description", "Optional Android viewId resource suffix from the UI map (e.g., 'fab', 'url_bar').")
+                                                }
+                                                putJsonObject("steps") {
+                                                    put("type", "STRING")
+                                                    put("description", "Optional JSON array string of up to 8 sequential actions to run rapidly in one burst when targets are already known, e.g. [{\"action\":\"TAP\",\"elementId\":5},{\"action\":\"TYPE_TEXT\",\"text\":\"Mom is coming back\"}].")
                                                 }
                                                 putJsonObject("caption") {
                                                     put("type", "STRING")
-                                                    put("description", "Short 3-6 word description shown on the Skydive HUD pill.")
+                                                    put("description", "Short 3-6 word description shown on the Skydive HUD & cursor badge.")
                                                 }
                                             }
                                             putJsonArray("required") {
@@ -488,9 +557,13 @@ object GeminiLiveProtocol {
                         argsObj?.forEach { (k, v) ->
                             val asText = when (v) {
                                 is JsonPrimitive -> v.contentOrNull.orEmpty()
-                                is JsonArray -> v.mapNotNull { el ->
-                                    runCatching { el.jsonPrimitive.contentOrNull }.getOrNull()
-                                }.joinToString(", ")
+                                is JsonArray -> if (k == "steps" || v.any { it is JsonObject }) {
+                                    v.toString()
+                                } else {
+                                    v.mapNotNull { el ->
+                                        runCatching { el.jsonPrimitive.contentOrNull }.getOrNull()
+                                    }.joinToString(", ")
+                                }
                                 else -> v.toString()
                             }
                             if (asText.isNotEmpty()) {

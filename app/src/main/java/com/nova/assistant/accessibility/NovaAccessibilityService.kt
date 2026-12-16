@@ -2,6 +2,9 @@ package com.nova.assistant.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
@@ -11,18 +14,21 @@ import android.util.Base64
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import com.nova.assistant.domain.AvatarCueType
 import com.nova.assistant.domain.AvatarScreenCue
 import com.nova.assistant.domain.ScrollDirection
 import com.nova.assistant.domain.SkydiveEngineHelper
+import com.nova.assistant.domain.SkydiveUiElement
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.CRC32
 import kotlin.math.abs
 import kotlin.math.max
@@ -41,8 +47,16 @@ data class SkydiveFrameResult(
     val frameHash: Long = 0L,
     val activePackage: String? = null,
     val screenSummary: String? = null,
+    val indexedElements: List<SkydiveUiElement> = emptyList(),
     val isRateLimited: Boolean = false,
     val screenshotError: String? = null
+)
+
+data class SmartActionResult(
+    val success: Boolean,
+    val resolvedXNorm: Float? = null,
+    val resolvedYNorm: Float? = null,
+    val detail: String = ""
 )
 
 class NovaAccessibilityService : AccessibilityService() {
@@ -93,8 +107,8 @@ class NovaAccessibilityService : AccessibilityService() {
 
     private fun detectHumanTakeoverInteraction(event: AccessibilityEvent) {
         val now = System.currentTimeMillis()
-        if (now < programmaticActionSuppressUntilMs) return
-        if (now - lastTakeoverSignalMs < 650L) return
+        if (programmaticActionDepth.get() > 0 || now < programmaticActionSuppressUntilMs) return
+        if (now - lastTakeoverSignalMs < 750L) return
 
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg.isBlank() || pkg == packageName || pkg == "com.android.systemui" || pkg.contains("inputmethod")) {
@@ -260,42 +274,211 @@ class NovaAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun inspectActiveScreenSummary(maxItems: Int = 28): String? {
-        val root = rootInActiveWindow ?: return null
-        val pkg = root.packageName?.toString().orEmpty()
-        val items = mutableListOf<String>()
+    private fun collectInteractiveRoots(): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        val seenIds = mutableSetOf<Int>()
 
-        traverseNodes(root, depth = 0, maxDepth = 16) { node ->
-            if (items.size >= maxItems) return@traverseNodes
-            val text = node.text?.toString()?.trim().orEmpty()
-            val desc = node.contentDescription?.toString()?.trim().orEmpty()
-            val viewId = node.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty()
-            val label = text.ifEmpty { desc }
-
-            val interesting = node.isEditable || node.isClickable || node.isScrollable || label.isNotEmpty()
-            if (interesting && (label.isNotEmpty() || node.isEditable)) {
-                val flags = buildList {
-                    if (node.isEditable) add("editable")
-                    if (node.isClickable) add("clickable")
-                    if (node.isScrollable) add("scrollable")
-                }.joinToString(",")
-                val idSuffix = if (viewId.isNotEmpty()) " #$viewId" else ""
-                val textShown = label.take(60).ifEmpty { "(input field)" }
-                items += "- [$flags$idSuffix] \"$textShown\""
+        runCatching {
+            val allWindows = windows.orEmpty()
+                .filter { win ->
+                    win.type == AccessibilityWindowInfo.TYPE_APPLICATION ||
+                        win.type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER
+                }
+                .sortedByDescending { win ->
+                    (if (win.isActive) 100 else 0) + (if (win.isFocused) 50 else 0) + win.layer
+                }
+            for (win in allWindows) {
+                val r = win.root ?: continue
+                val pkg = r.packageName?.toString().orEmpty()
+                if (pkg == packageName || pkg == "com.android.systemui" || pkg.contains("inputmethod")) continue
+                val key = System.identityHashCode(r)
+                if (seenIds.add(key)) {
+                    roots += r
+                }
             }
         }
 
-        return buildString {
-            append("Active package: ${pkg.ifEmpty { "unknown" }}")
-            if (items.isNotEmpty()) {
-                append("\nVisible interactive elements:\n")
-                append(items.joinToString("\n"))
+        rootInActiveWindow?.let { activeRoot ->
+            val pkg = activeRoot.packageName?.toString().orEmpty()
+            if (pkg != packageName && seenIds.add(System.identityHashCode(activeRoot))) {
+                roots.add(0, activeRoot)
             }
         }
+        return roots
+    }
+
+    fun captureIndexedUiElements(maxElements: Int = 45): List<SkydiveUiElement> {
+        val roots = collectInteractiveRoots()
+        if (roots.isEmpty()) {
+            lastIndexedElements = emptyList()
+            return emptyList()
+        }
+
+        val metrics = resources.displayMetrics
+        val screenW = metrics.widthPixels.coerceAtLeast(1)
+        val screenH = metrics.heightPixels.coerceAtLeast(1)
+
+        val rawCandidates = mutableListOf<SkydiveUiElement>()
+        val dedupeKeys = mutableSetOf<String>()
+        val rect = Rect()
+
+        for (root in roots) {
+            traverseNodes(root, depth = 0, maxDepth = 18) { node ->
+                if (rawCandidates.size >= maxElements * 2) return@traverseNodes
+                if (!node.isVisibleToUser) return@traverseNodes
+
+                node.getBoundsInScreen(rect)
+                if (rect.isEmpty || rect.width() < 8 || rect.height() < 8) return@traverseNodes
+                if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= screenW || rect.top >= screenH) {
+                    return@traverseNodes
+                }
+
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    node.hintText?.toString()?.trim().orEmpty()
+                } else {
+                    ""
+                }
+                val viewId = node.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty()
+                val classShort = node.className?.toString()?.substringAfterLast('.').orEmpty()
+
+                val isEditable = node.isEditable || classShort.contains("EditText", ignoreCase = true)
+                val isClickable = node.isClickable || node.isCheckable
+                val isScrollable = node.isScrollable
+
+                var label = when {
+                    text.isNotEmpty() && desc.isNotEmpty() && !desc.equals(text, ignoreCase = true) ->
+                        "$text ($desc)"
+                    text.isNotEmpty() -> text
+                    desc.isNotEmpty() -> desc
+                    hint.isNotEmpty() -> hint
+                    else -> ""
+                }
+
+                // For clickable cards/buttons whose text is inside child views (e.g. shopping product cards or "+" FABs)
+                if (label.isEmpty() && isClickable) {
+                    label = collectDescendantText(node, maxChars = 72)
+                }
+                if (label.isEmpty() && (isEditable || isClickable)) {
+                    label = when {
+                        viewId.contains("add", ignoreCase = true) || viewId.contains("fab", ignoreCase = true) || viewId.contains("create", ignoreCase = true) || viewId.contains("new", ignoreCase = true) -> "New / +"
+                        viewId.contains("search", ignoreCase = true) || viewId.contains("url", ignoreCase = true) -> "Search / URL"
+                        viewId.contains("title", ignoreCase = true) -> "Title field"
+                        viewId.contains("note", ignoreCase = true) || viewId.contains("body", ignoreCase = true) || viewId.contains("content", ignoreCase = true) || viewId.contains("editor", ignoreCase = true) -> "Note editor"
+                        viewId.isNotEmpty() -> viewId.replace('_', ' ')
+                        isEditable -> "(text input)"
+                        else -> ""
+                    }
+                }
+
+                val isMeaningfulText = label.length >= 2 && (
+                    label.contains("$") || label.contains("€") || label.contains("£") || label.contains("₦") ||
+                        label.contains("GHS", ignoreCase = true) || label.length <= 56
+                    )
+                val include = isEditable || (isClickable && label.isNotEmpty()) ||
+                    (isScrollable && rawCandidates.count { it.isScrollable } < 3) ||
+                    (isMeaningfulText && rect.height() < (screenH * 0.45f))
+
+                if (!include) return@traverseNodes
+
+                // Skip huge full-screen layout wrappers unless editable
+                if (!isEditable && !isScrollable &&
+                    rect.width() > screenW * 0.96f && rect.height() > screenH * 0.72f
+                ) {
+                    return@traverseNodes
+                }
+
+                val (cxNorm, cyNorm) = SkydiveEngineHelper.pixelsToNormalized(
+                    px = rect.exactCenterX(),
+                    py = rect.exactCenterY(),
+                    screenWidthPx = screenW,
+                    screenHeightPx = screenH
+                )
+                val wNorm = ((rect.width().toFloat() / screenW) * 1000f).coerceIn(1f, 1000f)
+                val hNorm = ((rect.height().toFloat() / screenH) * 1000f).coerceIn(1f, 1000f)
+
+                val role = when {
+                    isEditable -> "Input"
+                    viewId.contains("fab", ignoreCase = true) || classShort.contains("FloatingActionButton", ignoreCase = true) -> "FAB"
+                    classShort.contains("Button", ignoreCase = true) -> "Button"
+                    classShort.contains("Switch", ignoreCase = true) || classShort.contains("CheckBox", ignoreCase = true) -> "Toggle"
+                    classShort.contains("Tab", ignoreCase = true) -> "Tab"
+                    classShort.contains("Image", ignoreCase = true) && isClickable -> "IconBtn"
+                    isScrollable && !isClickable -> "List"
+                    isClickable -> "Item"
+                    else -> "Text"
+                }
+
+                val qx = (cxNorm / 22f).roundToInt()
+                val qy = (cyNorm / 22f).roundToInt()
+                val key = "$qx|$qy|${label.lowercase().take(28)}|$isEditable|$isClickable"
+                if (!dedupeKeys.add(key)) return@traverseNodes
+
+                rawCandidates += SkydiveUiElement(
+                    id = 0,
+                    label = label.ifEmpty { role }.take(72),
+                    role = role,
+                    viewId = viewId.takeIf { it.isNotEmpty() },
+                    xNorm = cxNorm,
+                    yNorm = cyNorm,
+                    widthNorm = wNorm,
+                    heightNorm = hNorm,
+                    isClickable = isClickable,
+                    isEditable = isEditable,
+                    isScrollable = isScrollable,
+                    isFocused = node.isFocused
+                )
+            }
+        }
+
+        // Prioritize interactive & editable controls first, then sort cleanly top-to-bottom, left-to-right
+        val prioritized = rawCandidates
+            .sortedWith(
+                compareByDescending<SkydiveUiElement> { it.isEditable }
+                    .thenByDescending { it.isClickable }
+                    .thenBy { (it.yNorm / 40f).roundToInt() }
+                    .thenBy { it.xNorm }
+            )
+            .take(maxElements)
+            .sortedWith(compareBy<SkydiveUiElement> { (it.yNorm / 35f).roundToInt() }.thenBy { it.xNorm })
+            .mapIndexed { idx, el -> el.copy(id = idx + 1) }
+
+        lastIndexedElements = prioritized
+        return prioritized
+    }
+
+    private fun collectDescendantText(root: AccessibilityNodeInfo, maxChars: Int = 72): String {
+        val parts = mutableListOf<String>()
+        traverseNodes(root, depth = 0, maxDepth = 4) { child ->
+            if (parts.sumOf { it.length } >= maxChars) return@traverseNodes
+            val t = child.text?.toString()?.trim().orEmpty()
+            val d = child.contentDescription?.toString()?.trim().orEmpty()
+            val piece = t.ifEmpty { d }
+            if (piece.isNotEmpty() && parts.none { it.equals(piece, ignoreCase = true) }) {
+                parts += piece
+            }
+        }
+        return parts.joinToString(" · ").take(maxChars)
+    }
+
+    fun inspectActiveScreenSummary(maxItems: Int = 36): String? {
+        val elements = captureIndexedUiElements(maxElements = maxItems)
+        val pkg = activePackageName()
+        if (pkg == null && elements.isEmpty()) return null
+        return SkydiveEngineHelper.formatIndexedUiMap(pkg, elements, maxElements = maxItems)
     }
 
     fun activePackageName(): String? {
-        return rootInActiveWindow?.packageName?.toString()
+        val active = rootInActiveWindow?.packageName?.toString()
+        if (!active.isNullOrBlank() && active != packageName && active != "com.android.systemui") {
+            return active
+        }
+        return collectInteractiveRoots().firstOrNull()?.packageName?.toString() ?: active
+    }
+
+    fun getLastIndexedElement(elementId: Int): SkydiveUiElement? {
+        return lastIndexedElements.firstOrNull { it.id == elementId }
     }
 
     suspend fun captureSkydiveFrame(
@@ -304,11 +487,13 @@ class NovaAccessibilityService : AccessibilityService() {
         includeSummary: Boolean = false
     ): SkydiveFrameResult {
         val pkg = activePackageName()
-        val summary = if (includeSummary) inspectActiveScreenSummary(maxItems = 24) else null
+        val elements = if (includeSummary) captureIndexedUiElements(maxElements = 42) else emptyList()
+        val summary = if (includeSummary) SkydiveEngineHelper.formatIndexedUiMap(pkg, elements, maxElements = 42) else null
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return SkydiveFrameResult(
                 activePackage = pkg,
                 screenSummary = summary,
+                indexedElements = elements,
                 screenshotError = "Live video stream requires Android 11+."
             )
         }
@@ -317,6 +502,7 @@ class NovaAccessibilityService : AccessibilityService() {
             return SkydiveFrameResult(
                 activePackage = pkg,
                 screenSummary = summary,
+                indexedElements = elements,
                 isRateLimited = capture.errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT,
                 screenshotError = capture.errorMessage
             )
@@ -327,7 +513,8 @@ class NovaAccessibilityService : AccessibilityService() {
             visualJpegBase64 = b64,
             frameHash = hash,
             activePackage = pkg,
-            screenSummary = summary
+            screenSummary = summary,
+            indexedElements = elements
         )
     }
 
@@ -626,43 +813,297 @@ class NovaAccessibilityService : AccessibilityService() {
     }
 
     suspend fun performScroll(direction: ScrollDirection): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val scrollable = findFirstScrollableNode(root)
-        if (scrollable != null) {
-            val action = when (direction) {
-                ScrollDirection.DOWN, ScrollDirection.RIGHT -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                ScrollDirection.UP, ScrollDirection.LEFT -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-            }
-            if (scrollable.performAction(action)) return true
+        return performLongScroll(direction = direction, distance = "medium", repeat = 1)
+    }
+
+    suspend fun performLongScroll(
+        direction: ScrollDirection,
+        distance: String? = "medium",
+        repeat: Int = 1,
+        onStrokeStart: (suspend (sxNorm: Float, syNorm: Float, exNorm: Float, eyNorm: Float) -> Unit)? = null
+    ): Boolean {
+        val count = repeat.coerceIn(1, 6)
+        val stroke = SkydiveEngineHelper.computeScrollStrokeNorm(direction, distance)
+        val sx = stroke[0]
+        val sy = stroke[1]
+        val ex = stroke[2]
+        val ey = stroke[3]
+        val durationMs = when (distance?.trim()?.lowercase()) {
+            "short" -> 220L
+            "long", "page", "full" -> 420L
+            else -> 310L
         }
-        return performSwipeGesture(direction)
+
+        beginProgrammaticAction()
+        try {
+            var anySuccess = false
+            var lastSignature = captureQuickScreenSignature()
+
+            for (idx in 0 until count) {
+                onStrokeStart?.invoke(sx, sy, ex, ey)
+                val gestureOk = dispatchSwipeNorm(sx, sy, ex, ey, durationMs = durationMs)
+                if (gestureOk) anySuccess = true
+
+                // If gesture didn't move a custom scrollable container, try accessibility scroll fallback
+                if (!gestureOk) {
+                    val scrollable = collectInteractiveRoots().firstNotNullOfOrNull { findFirstScrollableNode(it) }
+                    if (scrollable != null) {
+                        val action = when (direction) {
+                            ScrollDirection.DOWN, ScrollDirection.RIGHT -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                            ScrollDirection.UP, ScrollDirection.LEFT -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                        }
+                        if (scrollable.performAction(action)) anySuccess = true
+                    }
+                }
+
+                if (idx < count - 1) {
+                    delay(210L)
+                    val nextSignature = captureQuickScreenSignature()
+                    if (nextSignature.isNotEmpty() && nextSignature == lastSignature) {
+                        // Reached the end of the scrollable page; stop early cleanly
+                        break
+                    }
+                    lastSignature = nextSignature
+                }
+            }
+            return anySuccess
+        } finally {
+            endProgrammaticAction(1_250L)
+        }
+    }
+
+    suspend fun scrollUntilTextVisible(
+        targetText: String,
+        direction: ScrollDirection = ScrollDirection.DOWN,
+        maxScrolls: Int = 5,
+        onStrokeStart: (suspend (sxNorm: Float, syNorm: Float, exNorm: Float, eyNorm: Float) -> Unit)? = null
+    ): SkydiveUiElement? {
+        val needle = targetText.trim().lowercase()
+        if (needle.isEmpty()) return null
+
+        beginProgrammaticAction()
+        try {
+            val initialMatch = captureIndexedUiElements(maxElements = 45).firstOrNull {
+                it.label.lowercase().contains(needle)
+            }
+            if (initialMatch != null) return initialMatch
+
+            var lastSignature = captureQuickScreenSignature()
+            repeat(maxScrolls.coerceIn(1, 6)) {
+                performLongScroll(
+                    direction = direction,
+                    distance = "long",
+                    repeat = 1,
+                    onStrokeStart = onStrokeStart
+                )
+                delay(280L)
+                val match = captureIndexedUiElements(maxElements = 45).firstOrNull {
+                    it.label.lowercase().contains(needle)
+                }
+                if (match != null) return match
+
+                val sig = captureQuickScreenSignature()
+                if (sig.isNotEmpty() && sig == lastSignature) {
+                    return null
+                }
+                lastSignature = sig
+            }
+            return null
+        } finally {
+            endProgrammaticAction(1_250L)
+        }
+    }
+
+    private fun captureQuickScreenSignature(): String {
+        val roots = collectInteractiveRoots()
+        if (roots.isEmpty()) return ""
+        val sb = StringBuilder()
+        var count = 0
+        for (root in roots) {
+            traverseNodes(root, depth = 0, maxDepth = 12) { node ->
+                if (count >= 18) return@traverseNodes
+                val t = node.text?.toString()?.trim().orEmpty()
+                if (t.isNotEmpty()) {
+                    sb.append(t.take(24)).append('|')
+                    count++
+                }
+            }
+        }
+        return sb.toString()
     }
 
     suspend fun performSwipeGesture(direction: ScrollDirection): Boolean {
-        val metrics = resources.displayMetrics
-        val w = metrics.widthPixels.toFloat()
-        val h = metrics.heightPixels.toFloat()
-
-        val (startX, startY, endX, endY) = when (direction) {
-            ScrollDirection.DOWN -> listOf(w * 0.5f, h * 0.72f, w * 0.5f, h * 0.28f)
-            ScrollDirection.UP -> listOf(w * 0.5f, h * 0.28f, w * 0.5f, h * 0.72f)
-            ScrollDirection.LEFT -> listOf(w * 0.80f, h * 0.5f, w * 0.20f, h * 0.5f)
-            ScrollDirection.RIGHT -> listOf(w * 0.20f, h * 0.5f, w * 0.80f, h * 0.5f)
-        }
-
-        val path = Path().apply {
-            moveTo(startX, startY)
-            lineTo(endX, endY)
-        }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 320L))
-            .build()
-
-        return dispatchGestureAwait(gesture)
+        val stroke = SkydiveEngineHelper.computeScrollStrokeNorm(direction, "medium")
+        return dispatchSwipeNorm(stroke[0], stroke[1], stroke[2], stroke[3], durationMs = 310L)
     }
 
-    fun markProgrammaticActionWindow(durationMs: Long = 950L) {
-        programmaticActionSuppressUntilMs = System.currentTimeMillis() + durationMs.coerceIn(250L, 2_500L)
+    fun beginProgrammaticAction() {
+        programmaticActionDepth.incrementAndGet()
+        markProgrammaticActionWindow(2_200L)
+    }
+
+    fun endProgrammaticAction(cooldownMs: Long = 1_350L) {
+        val remaining = programmaticActionDepth.decrementAndGet()
+        if (remaining < 0) {
+            programmaticActionDepth.set(0)
+        }
+        markProgrammaticActionWindow(cooldownMs)
+    }
+
+    fun markProgrammaticActionWindow(durationMs: Long = 1_150L) {
+        val until = System.currentTimeMillis() + durationMs.coerceIn(250L, 4_000L)
+        if (until > programmaticActionSuppressUntilMs) {
+            programmaticActionSuppressUntilMs = until
+        }
+    }
+
+    suspend fun waitForAppLaunchReady(
+        expectedPackage: String?,
+        previousPackage: String?,
+        timeoutMs: Long = 2_200L
+    ) {
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(600L, 4_000L)
+        while (System.currentTimeMillis() < deadline) {
+            val curPkg = activePackageName()
+            val switched = when {
+                !expectedPackage.isNullOrBlank() && curPkg.equals(expectedPackage, ignoreCase = true) -> true
+                !curPkg.isNullOrBlank() && curPkg != previousPackage && curPkg != packageName && !curPkg.contains("launcher", ignoreCase = true) -> true
+                else -> false
+            }
+            if (switched) {
+                val elems = captureIndexedUiElements(maxElements = 24)
+                if (elems.size >= 2) {
+                    delay(220L)
+                    return
+                }
+            }
+            delay(130L)
+        }
+    }
+
+    fun resolveTargetNorm(
+        elementId: Int?,
+        xNorm: Float?,
+        yNorm: Float?,
+        targetText: String?,
+        targetViewId: String?
+    ): Pair<Float, Float>? {
+        if (elementId != null) {
+            getLastIndexedElement(elementId)?.let { el ->
+                return el.xNorm to el.yNorm
+            }
+        }
+
+        if (!targetText.isNullOrBlank() || !targetViewId.isNullOrBlank()) {
+            val matchedNode = findBestMatchingNodeAcrossWindows(
+                targetText = targetText,
+                targetDescription = targetText,
+                targetViewId = targetViewId,
+                requireEditable = false
+            )
+            if (matchedNode != null) {
+                val rect = Rect()
+                matchedNode.getBoundsInScreen(rect)
+                if (!rect.isEmpty && rect.width() > 4 && rect.height() > 4) {
+                    val metrics = resources.displayMetrics
+                    return SkydiveEngineHelper.pixelsToNormalized(
+                        px = rect.exactCenterX(),
+                        py = rect.exactCenterY(),
+                        screenWidthPx = metrics.widthPixels,
+                        screenHeightPx = metrics.heightPixels
+                    )
+                }
+            }
+        }
+
+        if (xNorm != null && yNorm != null) {
+            return xNorm to yNorm
+        }
+        return null
+    }
+
+    suspend fun clickSmartElement(
+        elementId: Int?,
+        xNorm: Float?,
+        yNorm: Float?,
+        targetText: String?,
+        targetViewId: String?
+    ): SmartActionResult {
+        beginProgrammaticAction()
+        try {
+            val indexed = elementId?.let { getLastIndexedElement(it) }
+            val queryText = targetText?.takeIf { it.isNotBlank() } ?: indexed?.label
+            val queryViewId = targetViewId?.takeIf { it.isNotBlank() } ?: indexed?.viewId
+
+            // 1. Prefer live semantic node match across all interactive windows
+            val matchedNode = if (!queryText.isNullOrBlank() || !queryViewId.isNullOrBlank()) {
+                findBestMatchingNodeAcrossWindows(
+                    targetText = queryText,
+                    targetDescription = queryText,
+                    targetViewId = queryViewId,
+                    requireEditable = false
+                )
+            } else {
+                null
+            }
+
+            if (matchedNode != null) {
+                val rect = Rect()
+                matchedNode.getBoundsInScreen(rect)
+                val metrics = resources.displayMetrics
+                val nodeNorm = if (!rect.isEmpty && rect.width() > 4 && rect.height() > 4) {
+                    SkydiveEngineHelper.pixelsToNormalized(
+                        rect.exactCenterX(),
+                        rect.exactCenterY(),
+                        metrics.widthPixels,
+                        metrics.heightPixels
+                    )
+                } else {
+                    null
+                }
+
+                // Prefer real touch tap at exact node center (works identically on WebViews, Compose, React Native, Flutter, native Views)
+                val tapNorm = nodeNorm ?: (indexed?.let { it.xNorm to it.yNorm })
+                if (tapNorm != null) {
+                    val tapped = dispatchTapNorm(tapNorm.first, tapNorm.second)
+                    if (tapped) {
+                        return SmartActionResult(
+                            success = true,
+                            resolvedXNorm = tapNorm.first,
+                            resolvedYNorm = tapNorm.second,
+                            detail = "Clicked \"${queryText ?: "element"}\" @(${tapNorm.first.roundToInt()},${tapNorm.second.roundToInt()})"
+                        )
+                    }
+                }
+
+                val clickable = findClickableAncestor(matchedNode) ?: matchedNode
+                if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return SmartActionResult(
+                        success = true,
+                        resolvedXNorm = tapNorm?.first,
+                        resolvedYNorm = tapNorm?.second,
+                        detail = "Clicked \"${queryText ?: "element"}\""
+                    )
+                }
+            }
+
+            // 2. Fallback to indexed element coordinates or explicit normalized (x, y)
+            val fallbackX = indexed?.xNorm ?: xNorm
+            val fallbackY = indexed?.yNorm ?: yNorm
+            if (fallbackX != null && fallbackY != null) {
+                val tapped = dispatchTapNorm(fallbackX, fallbackY)
+                return SmartActionResult(
+                    success = tapped,
+                    resolvedXNorm = fallbackX,
+                    resolvedYNorm = fallbackY,
+                    detail = "Tapped (${fallbackX.roundToInt()}, ${fallbackY.roundToInt()})"
+                )
+            }
+
+            return SmartActionResult(success = false, detail = "No matching target found")
+        } finally {
+            endProgrammaticAction(1_200L)
+        }
     }
 
     suspend fun dispatchTapNorm(xNorm: Float, yNorm: Float): Boolean {
@@ -673,7 +1114,7 @@ class NovaAccessibilityService : AccessibilityService() {
             screenWidthPx = metrics.widthPixels,
             screenHeightPx = metrics.heightPixels
         )
-        markProgrammaticActionWindow()
+        markProgrammaticActionWindow(1_200L)
         return dispatchTapGesture(px, py)
     }
 
@@ -685,7 +1126,7 @@ class NovaAccessibilityService : AccessibilityService() {
             screenWidthPx = metrics.widthPixels,
             screenHeightPx = metrics.heightPixels
         )
-        markProgrammaticActionWindow()
+        markProgrammaticActionWindow(1_250L)
         val p1 = Path().apply { moveTo(px, py) }
         val p2 = Path().apply { moveTo(px, py) }
         val gesture = GestureDescription.Builder()
@@ -703,7 +1144,7 @@ class NovaAccessibilityService : AccessibilityService() {
             screenWidthPx = metrics.widthPixels,
             screenHeightPx = metrics.heightPixels
         )
-        markProgrammaticActionWindow(1_250L)
+        markProgrammaticActionWindow(1_550L)
         val path = Path().apply { moveTo(px, py) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, 650L))
@@ -731,15 +1172,202 @@ class NovaAccessibilityService : AccessibilityService() {
             metrics.widthPixels,
             metrics.heightPixels
         )
-        markProgrammaticActionWindow()
+        markProgrammaticActionWindow(1_250L)
         val path = Path().apply {
             moveTo(sx, sy)
             lineTo(ex, ey)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(150L, 900L)))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(150L, 950L)))
             .build()
         return dispatchGestureAwait(gesture)
+    }
+
+    /**
+     * 4-tier universal text input engine that works across standard Android EditTexts,
+     * Samsung Notes, Google Keep, Notion, Chrome WebViews, and custom rich-text canvases:
+     * 1) Focus/tap target field & wait dynamically for FOCUS_INPUT across all active windows
+     * 2) Support append vs replace cleanly without clobbering existing note content
+     * 3) Perform ACTION_SET_TEXT when supported
+     * 4) Universal Clipboard ACTION_PASTE fallback (saving & restoring user's prior clip)
+     */
+    suspend fun inputTextSmart(
+        elementId: Int?,
+        xNorm: Float?,
+        yNorm: Float?,
+        text: String,
+        targetText: String?,
+        targetViewId: String?,
+        submit: Boolean,
+        append: Boolean = false,
+        replace: Boolean = false
+    ): SmartActionResult {
+        beginProgrammaticAction()
+        try {
+            val indexed = elementId?.let { getLastIndexedElement(it) }
+            val tapTarget = resolveTargetNorm(
+                elementId = elementId,
+                xNorm = xNorm,
+                yNorm = yNorm,
+                targetText = targetText,
+                targetViewId = targetViewId
+            )
+
+            // 1. Tap/focus the field first if coordinates or target were provided (or if no input is currently focused)
+            val alreadyFocused = findFocusedInputAcrossWindows()
+            if (tapTarget != null && (alreadyFocused == null || xNorm != null || elementId != null || !targetText.isNullOrBlank())) {
+                dispatchTapNorm(tapTarget.first, tapTarget.second)
+                // Poll up to 680ms for keyboard/editor focus inflation
+                val deadline = System.currentTimeMillis() + 680L
+                while (System.currentTimeMillis() < deadline) {
+                    if (findFocusedInputAcrossWindows() != null) break
+                    delay(85L)
+                }
+            }
+
+            // 2. Locate best input node across ALL active windows
+            val targetNode = findFocusedInputAcrossWindows()
+                ?: findBestMatchingNodeAcrossWindows(
+                    targetText = targetText ?: indexed?.label,
+                    targetDescription = targetText ?: indexed?.label,
+                    targetViewId = targetViewId ?: indexed?.viewId,
+                    requireEditable = true
+                )
+                ?: findFirstEditableNodeAcrossWindows()
+                ?: if (!targetText.isNullOrBlank() || !targetViewId.isNullOrBlank()) {
+                    findBestMatchingNodeAcrossWindows(
+                        targetText = targetText,
+                        targetDescription = targetText,
+                        targetViewId = targetViewId,
+                        requireEditable = false
+                    )
+                } else {
+                    null
+                }
+
+            var typedOk = false
+            if (targetNode != null) {
+                targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                if (!targetNode.isFocused) {
+                    targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    delay(120L)
+                }
+
+                val existingText = targetNode.text?.toString().orEmpty()
+                val hintText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    targetNode.hintText?.toString().orEmpty()
+                } else {
+                    ""
+                }
+                val isHintDisplayed = existingText.isNotEmpty() && existingText == hintText
+                val realExisting = if (isHintDisplayed) "" else existingText
+
+                val finalText = if (append && !replace && realExisting.isNotBlank()) {
+                    if (realExisting.endsWith("\n") || realExisting.endsWith(" ")) {
+                        "$realExisting$text"
+                    } else {
+                        "$realExisting\n$text"
+                    }
+                } else {
+                    text
+                }
+
+                // Tier 3: Try ACTION_SET_TEXT first for standard EditTexts
+                val supportsSetText = targetNode.isEditable ||
+                    targetNode.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
+                if (supportsSetText) {
+                    val args = Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, finalText)
+                    }
+                    typedOk = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    if (typedOk) {
+                        delay(100L)
+                        runCatching { targetNode.refresh() }
+                        val after = targetNode.text?.toString().orEmpty()
+                        // Some rich editors (Samsung Notes / Notion / WebView) return true to SET_TEXT without mutating text!
+                        if (after.isEmpty() && finalText.isNotEmpty() && !targetNode.isPassword) {
+                            typedOk = false
+                        }
+                    }
+                }
+
+                // Tier 4: Universal Clipboard ACTION_PASTE fallback (handles Samsung Notes, Google Keep, WebViews, Notion)
+                if (!typedOk) {
+                    typedOk = pasteTextIntoNode(
+                        node = targetNode,
+                        textToPaste = if (append && !replace && realExisting.isNotBlank()) "\n$text" else text,
+                        selectAllFirst = replace && realExisting.isNotEmpty()
+                    )
+                }
+            }
+
+            // Last-resort clipboard paste onto whatever window currently holds input focus
+            if (!typedOk) {
+                val fallbackFocus = findFocusedInputAcrossWindows() ?: rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                if (fallbackFocus != null) {
+                    typedOk = pasteTextIntoNode(
+                        node = fallbackFocus,
+                        textToPaste = text,
+                        selectAllFirst = replace
+                    )
+                }
+            }
+
+            if (typedOk && submit) {
+                delay(200L)
+                submitCurrentInput()
+            }
+
+            return SmartActionResult(
+                success = typedOk,
+                resolvedXNorm = tapTarget?.first,
+                resolvedYNorm = tapTarget?.second,
+                detail = if (typedOk) "Typed \"$text\"" else "Could not find an active text editor for \"$text\""
+            )
+        } finally {
+            endProgrammaticAction(1_350L)
+        }
+    }
+
+    private suspend fun pasteTextIntoNode(
+        node: AccessibilityNodeInfo,
+        textToPaste: String,
+        selectAllFirst: Boolean
+    ): Boolean {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+        var previousClip: ClipData? = null
+        val clipPrepared = withContext(Dispatchers.Main.immediate) {
+            runCatching {
+                previousClip = clipboard.primaryClip
+                clipboard.setPrimaryClip(ClipData.newPlainText("nova_input", textToPaste))
+                true
+            }.getOrDefault(false)
+        }
+        if (!clipPrepared) return false
+
+        delay(80L)
+        if (selectAllFirst) {
+            val len = node.text?.length ?: 0
+            if (len > 0) {
+                val selArgs = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
+                }
+                node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                delay(60L)
+            }
+        }
+
+        val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        delay(220L)
+
+        // Restore previous clipboard politely so we don't overwrite the user's copied text
+        previousClip?.let { prev ->
+            withContext(Dispatchers.Main.immediate) {
+                runCatching { clipboard.setPrimaryClip(prev) }
+            }
+        }
+        return pasted
     }
 
     suspend fun inputTextAtNorm(
@@ -750,45 +1378,55 @@ class NovaAccessibilityService : AccessibilityService() {
         targetViewId: String?,
         submit: Boolean
     ): Boolean {
-        markProgrammaticActionWindow(1_400L)
-        if (xNorm != null && yNorm != null) {
-            dispatchTapNorm(xNorm, yNorm)
-            delay(300L)
-        }
+        return inputTextSmart(
+            elementId = null,
+            xNorm = xNorm,
+            yNorm = yNorm,
+            text = text,
+            targetText = targetText,
+            targetViewId = targetViewId,
+            submit = submit
+        ).success
+    }
 
-        val root = rootInActiveWindow
-        val focusedEditable = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
-        val targetNode = focusedEditable ?: if (root != null) {
-            findBestMatchingNode(
+    private fun findFocusedInputAcrossWindows(): AccessibilityNodeInfo? {
+        rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { focused ->
+            if (focused.isVisibleToUser) return focused
+        }
+        for (root in collectInteractiveRoots()) {
+            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { focused ->
+                if (focused.isVisibleToUser) return focused
+            }
+        }
+        return null
+    }
+
+    private fun findFirstEditableNodeAcrossWindows(): AccessibilityNodeInfo? {
+        for (root in collectInteractiveRoots()) {
+            findFirstEditableNode(root)?.let { return it }
+        }
+        return null
+    }
+
+    private fun findBestMatchingNodeAcrossWindows(
+        targetText: String?,
+        targetDescription: String?,
+        targetViewId: String?,
+        targetClassName: String? = null,
+        requireEditable: Boolean
+    ): AccessibilityNodeInfo? {
+        for (root in collectInteractiveRoots()) {
+            val found = findBestMatchingNode(
                 root = root,
                 targetText = targetText,
-                targetDescription = targetText,
+                targetDescription = targetDescription,
                 targetViewId = targetViewId,
-                requireEditable = true
-            ) ?: findFirstEditableNode(root)
-        } else {
-            null
-        }
-
-        val typedOk = if (targetNode != null) {
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-            }
-            targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        } else {
-            findAndInputText(
-                targetText = targetText,
-                targetDescription = targetText,
-                targetViewId = targetViewId,
-                inputText = text
+                targetClassName = targetClassName,
+                requireEditable = requireEditable
             )
+            if (found != null) return found
         }
-
-        if (typedOk && submit) {
-            delay(200L)
-            submitCurrentInput()
-        }
-        return typedOk
+        return null
     }
 
     private suspend fun dispatchTapGesture(x: Float, y: Float): Boolean {
@@ -956,6 +1594,11 @@ class NovaAccessibilityService : AccessibilityService() {
 
         @Volatile
         private var programmaticActionSuppressUntilMs: Long = 0L
+
+        private val programmaticActionDepth = AtomicInteger(0)
+
+        @Volatile
+        private var lastIndexedElements: List<SkydiveUiElement> = emptyList()
 
         fun updateMonitoringState(
             demoRecording: Boolean,

@@ -17,8 +17,17 @@ sealed class DirectNotesCommand {
     data class GetTaskByIndex(val oneBasedOrLast: Int) : DirectNotesCommand()
     data object ListActiveTasks : DirectNotesCommand()
     data object ListNotes : DirectNotesCommand()
+    data class GetNote(val index: Int?, val query: String?) : DirectNotesCommand()
     data class AddTasks(val items: List<String>) : DirectNotesCommand()
     data class SaveNote(val title: String, val content: String) : DirectNotesCommand()
+    data class UpdateNote(
+        val index: Int?,
+        val titleQuery: String?,
+        val newTitle: String? = null,
+        val newContent: String,
+        val append: Boolean = false
+    ) : DirectNotesCommand()
+    data class DeleteNote(val index: Int?, val query: String?) : DirectNotesCommand()
     data class CompleteTask(val index: Int?, val query: String?) : DirectNotesCommand()
     data class DeleteTask(val index: Int?, val query: String?) : DirectNotesCommand()
     data class ShareToExternalApp(val appName: String?, val query: String?) : DirectNotesCommand()
@@ -37,7 +46,7 @@ object NotesTasksHelper {
         "eighth" to 8, "8th" to 8, "eight" to 8,
         "ninth" to 9, "9th" to 9, "nine" to 9,
         "tenth" to 10, "10th" to 10, "ten" to 10,
-        "last" to -1, "latest" to -1, "final" to -1
+        "last" to -1, "latest" to -1, "final" to -1, "recent" to -1
     )
 
     fun parseOrdinalIndex(raw: String?): Int? {
@@ -109,6 +118,87 @@ object NotesTasksHelper {
             ?: ordered.firstOrNull { it.content.lowercase().contains(cleanQuery) }
     }
 
+    /**
+     * Resolves an existing NOTE for in-place editing, appending, reading, or deleting.
+     * Notes are ordered most-recently-updated first (`allNotesOrdered`), so index 1 or -1
+     * ("latest"/"last"/"my note") cleanly resolves to the most recent note when no title is specified.
+     */
+    fun resolveNoteByIndexOrQuery(
+        entries: List<NoteTaskEntity>,
+        index: Int?,
+        query: String? = null,
+        fallbackToLatestIfAmbiguous: Boolean = false
+    ): NoteTaskEntity? {
+        val notes = allNotesOrdered(entries)
+        if (notes.isEmpty()) return null
+
+        if (index != null) {
+            return when {
+                index == -1 -> notes.firstOrNull()
+                index in 1..notes.size -> notes[index - 1]
+                else -> null
+            }
+        }
+
+        val cleanQuery = cleanNoteReferenceQuery(query)
+        if (cleanQuery.isEmpty()) {
+            return if (fallbackToLatestIfAmbiguous) notes.firstOrNull() else null
+        }
+
+        // Exact title match -> substring title match -> token overlap -> content match
+        val exact = notes.firstOrNull { it.title.trim().lowercase() == cleanQuery }
+        if (exact != null) return exact
+
+        val titleContains = notes.firstOrNull {
+            val t = it.title.trim().lowercase()
+            t.contains(cleanQuery) || (t.length >= 3 && cleanQuery.contains(t))
+        }
+        if (titleContains != null) return titleContains
+
+        val queryTokens = cleanQuery.split(' ').filter { it.length >= 2 }
+        if (queryTokens.isNotEmpty()) {
+            val tokenBest = notes.maxByOrNull { note ->
+                val hay = "${note.title} ${note.content}".lowercase()
+                queryTokens.count { tok -> hay.contains(tok) }
+            }
+            if (tokenBest != null) {
+                val hay = "${tokenBest.title} ${tokenBest.content}".lowercase()
+                if (queryTokens.any { hay.contains(it) }) {
+                    return tokenBest
+                }
+            }
+        }
+
+        val contentMatch = notes.firstOrNull { it.content.lowercase().contains(cleanQuery) }
+        if (contentMatch != null) return contentMatch
+
+        return if (fallbackToLatestIfAmbiguous && notes.size == 1) notes.first() else null
+    }
+
+    fun mergeUpdatedNoteContent(
+        existingContent: String,
+        incomingText: String,
+        append: Boolean
+    ): String {
+        val cleanIncoming = incomingText.trim()
+        if (!append) return cleanIncoming
+        val existing = existingContent.trim()
+        if (existing.isEmpty()) return cleanIncoming
+        if (cleanIncoming.isEmpty()) return existing
+        if (existing.endsWith(cleanIncoming, ignoreCase = true)) return existing
+        return "$existing\n$cleanIncoming"
+    }
+
+    private fun cleanNoteReferenceQuery(raw: String?): String {
+        val base = raw?.trim()?.lowercase().orEmpty()
+            .replace(Regex("""^(?:my|the|that|this|existing|current)\s+"""), "")
+            .replace(Regex("""\b(?:note|notes)\b"""), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        if (base in setOf("", "last", "latest", "recent", "current", "existing")) return ""
+        return base
+    }
+
     fun activeTasksOrdered(entries: List<NoteTaskEntity>): List<NoteTaskEntity> {
         return entries
             .filter { NoteTaskType.fromRaw(it.entryType) == NoteTaskType.TASK && !it.isCompleted }
@@ -158,14 +248,14 @@ object NotesTasksHelper {
         if (notes.isEmpty()) {
             return "You don't have any saved notes in Nova yet."
         }
-        val summary = notes.take(maxItems).joinToString("; ") { note ->
+        val summary = notes.take(maxItems).mapIndexed { idx, note ->
             val snippet = note.content.take(70)
             if (snippet.isNotBlank() && !snippet.equals(note.title, ignoreCase = true)) {
-                "${note.title}: $snippet"
+                "${idx + 1}. ${note.title}: $snippet"
             } else {
-                note.title
+                "${idx + 1}. ${note.title}"
             }
-        }
+        }.joinToString("; ")
         return "You have ${notes.size} note${if (notes.size == 1) "" else "s"}: $summary."
     }
 
@@ -191,6 +281,75 @@ object NotesTasksHelper {
         }
         if (Regex("""^(?:nova\s+)?(?:what are|list|show|read|check)\s+my\s+notes\??$""").matches(lower)) {
             return DirectNotesCommand.ListNotes
+        }
+
+        // 2b. Append to existing note: "add eggs and milk to my shopping note", "append ... to my last note"
+        val appendToNoteMatch = Regex(
+            """^(?:nova\s+)?(?:append|add)\s+(.+?)\s+(?:to|into|onto)\s+(?:my\s+|the\s+)?(.+?\bnote\b(?:\s*#?\d+)?|\bnote\s+#?\d+)$""",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (appendToNoteMatch != null) {
+            val incoming = appendToNoteMatch.groupValues[1].trim().removeSurrounding("\"").trim()
+            val targetRef = appendToNoteMatch.groupValues[2].trim()
+            if (incoming.isNotEmpty()) {
+                val idx = parseOrdinalIndex(targetRef)
+                val titleQuery = cleanNoteReferenceQuery(targetRef).takeIf { it.isNotEmpty() }
+                return DirectNotesCommand.UpdateNote(
+                    index = idx,
+                    titleQuery = titleQuery,
+                    newContent = incoming,
+                    append = true
+                )
+            }
+        }
+
+        // 2c. Update/edit/change/replace existing note:
+        // "update my shopping note with eggs", "edit my last note to say Mom is coming back",
+        // "update note 2: pick up dry cleaning", "change my groceries note to buy apples"
+        val updateNoteMatch = Regex(
+            """^(?:nova\s+)?(?:update|edit|change|modify|replace|rewrite)\s+(?:my\s+|the\s+)?(.+?\bnote\b(?:\s*#?\d+)?|\bnote\s+#?\d+)\s*(?:with|to\s+say|to\s+be|to|:)\s*(.+)$""",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (updateNoteMatch != null) {
+            val targetRef = updateNoteMatch.groupValues[1].trim()
+            val incoming = updateNoteMatch.groupValues[2].trim().removeSurrounding("\"").trim()
+            if (incoming.isNotEmpty()) {
+                val idx = parseOrdinalIndex(targetRef)
+                val titleQuery = cleanNoteReferenceQuery(targetRef).takeIf { it.isNotEmpty() }
+                val isReplace = lower.startsWith("replace") || lower.startsWith("rewrite") || lower.startsWith("change")
+                return DirectNotesCommand.UpdateNote(
+                    index = idx,
+                    titleQuery = titleQuery,
+                    newContent = incoming,
+                    append = !isReplace && lower.contains(" with ") && lower.contains("add")
+                )
+            }
+        }
+
+        // 2d. Delete note: "delete my shopping note", "remove note 2"
+        val deleteNoteMatch = Regex(
+            """^(?:nova\s+)?(?:delete|remove)\s+(?:my\s+|the\s+)?(.+?\bnote\b(?:\s*#?\d+)?|\bnote\s+#?\d+)$""",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (deleteNoteMatch != null) {
+            val targetRef = deleteNoteMatch.groupValues[1].trim()
+            return DirectNotesCommand.DeleteNote(
+                index = parseOrdinalIndex(targetRef),
+                query = cleanNoteReferenceQuery(targetRef).takeIf { it.isNotEmpty() }
+            )
+        }
+
+        // 2e. Read specific note: "read my shopping note", "what's in my last note"
+        val readNoteMatch = Regex(
+            """^(?:nova\s+)?(?:read|open|show|what(?:'s| is)\s+in)\s+(?:my\s+|the\s+)?(.+?\bnote\b(?:\s*#?\d+)?|\bnote\s+#?\d+)\??$""",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (readNoteMatch != null) {
+            val targetRef = readNoteMatch.groupValues[1].trim()
+            return DirectNotesCommand.GetNote(
+                index = parseOrdinalIndex(targetRef),
+                query = cleanNoteReferenceQuery(targetRef).takeIf { it.isNotEmpty() }
+            )
         }
 
         // 3. Complete task: "mark task 3 done", "complete my second task", "finish buying milk"

@@ -9,6 +9,7 @@ import com.nova.assistant.domain.LivePromptBuilder
 import com.nova.assistant.domain.LiveVoiceState
 import com.nova.assistant.domain.SkydiveFrameStreamPolicy
 import com.nova.assistant.domain.SkydiveSpeedTier
+import com.nova.assistant.domain.SleepCommandDetector
 import com.nova.assistant.domain.SupportedLanguage
 import com.nova.assistant.domain.TranslatorDetectionState
 import com.nova.assistant.domain.VoiceSessionMode
@@ -79,7 +80,9 @@ class GeminiLiveVoiceProvider(
     private val onRequestSkydiveFrame: (suspend (SkydiveSpeedTier) -> SkydiveCapturedFrame?)? = null,
     private val onSkydiveFrameStreamStats: ((sentDelta: Int, skippedDelta: Int, pkg: String?) -> Unit)? = null,
     private val onExecuteSkydiveAction: (suspend (Map<String, String>) -> SkydiveActionOutcome)? = null,
-    private val onSkydiveAnnotate: (suspend (Map<String, String>) -> String)? = null
+    private val onInspectSkydiveScreen: (suspend (String?) -> SkydiveActionOutcome)? = null,
+    private val onSkydiveAnnotate: (suspend (Map<String, String>) -> String)? = null,
+    private val onVoiceSleepRequested: ((String) -> Unit)? = null
 ) {
     private val liveExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         if (!endedExplicitly) {
@@ -186,6 +189,9 @@ class GeminiLiveVoiceProvider(
 
     private var activeInputEntryId: String? = null
     private var activeOutputEntryId: String? = null
+
+    @Volatile
+    private var sleepAlreadyTriggeredForSession: Boolean = false
 
     init {
         audioEngine.onMicLevelUpdated = { rms ->
@@ -760,6 +766,7 @@ class GeminiLiveVoiceProvider(
                 is LiveServerEvent.SetupComplete -> {
                     setupCompleted = true
                     reconnectAttempts = 0
+                    sleepAlreadyTriggeredForSession = false
                     lastSpeechActivityMs = System.currentTimeMillis()
                     synchronized(autoMuteLock) {
                         autoMuteController.reset()
@@ -811,10 +818,19 @@ class GeminiLiveVoiceProvider(
                         mode = config.mode,
                         languageHint = event.languageCode
                     )
+                    val latestUserText = _transcripts.value
+                        .lastOrNull { it.id == activeInputEntryId || it.speaker == VoiceTranscriptSpeaker.USER }
+                        ?.text ?: event.text
+                    if (config.mode != VoiceSessionMode.LIVE_TRANSLATOR &&
+                        !sleepAlreadyTriggeredForSession &&
+                        SleepCommandDetector.isSleepCommand(latestUserText, config.settings.voiceSleepPhrase)
+                    ) {
+                        sleepAlreadyTriggeredForSession = true
+                        appendSystemNotice("Sleep phrase heard — entering standby")
+                        onVoiceSleepRequested?.invoke("Sleep phrase: \"$latestUserText\"")
+                        return
+                    }
                     if (config.mode == VoiceSessionMode.LIVE_TRANSLATOR) {
-                        val latestUserText = _transcripts.value
-                            .lastOrNull { it.id == activeInputEntryId || it.speaker == VoiceTranscriptSpeaker.USER }
-                            ?.text ?: event.text
                         val myLang = SupportedLanguage.fromCode(config.settings.translatorMyLanguage)
                         val otherLang = SupportedLanguage.fromCode(config.settings.translatorOtherLanguage)
                         val inferred = LivePromptBuilder.inferDetectionFromTranscript(
@@ -953,6 +969,47 @@ class GeminiLiveVoiceProvider(
                                             callId = call.id,
                                             name = call.name,
                                             resultMessage = notesReply
+                                        )
+                                    )
+                                }
+
+                                call.name == GeminiLiveProtocol.TOOL_PUT_NOVA_TO_SLEEP -> {
+                                    if (!sleepAlreadyTriggeredForSession) {
+                                        sleepAlreadyTriggeredForSession = true
+                                        appendSystemNotice("Entering sleep standby")
+                                        webSocket.send(
+                                            GeminiLiveProtocol.buildToolResponseFrame(
+                                                callId = call.id,
+                                                name = call.name,
+                                                resultMessage = "Nova is going to sleep now."
+                                            )
+                                        )
+                                        onVoiceSleepRequested?.invoke(call.arguments["reason"] ?: "Sleep command")
+                                    }
+                                    return@launch
+                                }
+
+                                call.name == GeminiLiveProtocol.TOOL_SKYDIVE_INSPECT -> {
+                                    val inspected = runCatching {
+                                        onInspectSkydiveScreen?.invoke(call.arguments["reason"])
+                                            ?: SkydiveActionOutcome(toolResponseText = "Skydive screen inspection is unavailable.")
+                                    }.getOrElse { err ->
+                                        SkydiveActionOutcome(
+                                            toolResponseText = "Screen inspect error: ${err.localizedMessage ?: "unknown error"}"
+                                        )
+                                    }
+                                    inspected.freshFrameBase64?.takeIf { it.isNotBlank() }?.let { b64 ->
+                                        webSocket.send(GeminiLiveProtocol.buildRealtimeVideoFrame(b64))
+                                        onSkydiveFrameStreamStats?.invoke(1, 0, null)
+                                    }
+                                    inspected.noticeLabel?.takeIf { it.isNotBlank() }?.let { label ->
+                                        appendSystemNotice(label)
+                                    }
+                                    webSocket.send(
+                                        GeminiLiveProtocol.buildToolResponseFrame(
+                                            callId = call.id,
+                                            name = call.name,
+                                            resultMessage = inspected.toolResponseText
                                         )
                                     )
                                 }

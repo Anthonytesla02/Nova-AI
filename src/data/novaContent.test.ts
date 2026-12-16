@@ -73,6 +73,9 @@ test('buildFullGuideMarkdown compiles all chapters, snippets, prompts, and Room 
   assert.ok(md.includes('<nova_plan>'));
   assert.ok(md.includes('SkydiveEngineHelper'));
   assert.ok(md.includes('skydive_act_on_screen'));
+  assert.ok(md.includes('SleepCommandDetector'));
+  assert.ok(md.includes('UPDATE_NOTE'));
+  assert.ok(md.includes('SkydiveCursorLayer'));
   assert.ok(md.includes(VERBATIM_PROMPTS.organizeSummaryPrompt));
   assert.ok(md.includes(VERBATIM_PROMPTS.adaptUiStepPrompt));
   assert.ok(md.includes('contextual_memories'));

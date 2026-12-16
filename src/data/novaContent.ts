@@ -293,40 +293,40 @@ export const PLAYGROUND_SCENARIOS: PlaygroundScenario[] = [
   },
   {
     id: 'skydive-copilot',
-    label: 'Skydive Screen Co-Pilot',
+    label: 'Skydive Cursor Co-Pilot',
     prompt:
-      'Watch my screen and walk me through turning on private DNS in Android Settings — pause automatically if I scroll.',
-    modeLabel: 'VoiceSessionMode.SKYDIVE_COPILOT · Gemini Live + SkydiveHudManager',
-    memoryReads: ['Skydive Speed Tier: TURBO (~0.6s)', 'Annotations HUD: ON'],
+      'Open my notes app, create a new note, and write "Mom is coming back" — then go to sleep when I say "Nova sleep".',
+    modeLabel: 'VoiceSessionMode.SKYDIVE_COPILOT · Autonomous Cursor + Multi-Window UI Map',
+    memoryReads: ['Skydive AI Mouse Cursor: ON', 'Voice Sleep Phrase: "Nova sleep"'],
     stages: [
       {
         id: 'sk-1',
-        stageType: 'STREAM_FRAMES',
-        title: 'Adaptive Continuous Screen Stream',
+        stageType: 'INDEXED_UI_MAP',
+        title: 'Multi-Window Launch & Indexed Controls',
         explanation:
-          'SkydiveFrameStreamPolicy streams deduplicated JPEG frames (0..1000 norm space) over Gemini Live BiDi while preserving speech full-duplex.',
-        artifactLabel: 'SkydiveFrameStreamPolicy',
-        artifactValue: 'Turbo stream ~0.6s active / 6s keepalive · Hash deduplication enabled.',
+          'OPEN_APP waits dynamically via waitForAppLaunchReady() and scans all interactive windows to index controls ([1] FAB "Create note" @(880,910)).',
+        artifactLabel: 'SkydiveEngineHelper.formatIndexedUiMap',
+        artifactValue: '[14] FAB "Create note" @(880,910) [clickable] · Fresh screenshot attached.',
         avatarMood: 'LISTENING',
       },
       {
         id: 'sk-2',
-        stageType: 'VISUAL_ANNOTATE',
-        title: 'System-Wide Visual Guidance HUD',
+        stageType: 'CURSOR_MULTI_STEP',
+        title: 'AI Mouse Cursor Click + 4-Tier Typing',
         explanation:
-          'skydive_annotate_screen renders non-blocking TARGET_RING & TEACH_CALLOUT overlays directly over Android Settings via SkydiveHudManager.',
-        artifactLabel: 'SkydiveHudManager',
-        artifactValue: 'TARGET_RING @ (520, 415) -> "Tap Network & Internet"',
+          'SkydiveCursorLayer glides the visible pointer to the "+" FAB, clicks with a sonar ring, and enters "Mom is coming back" via inputTextSmart() with Clipboard paste fallback.',
+        artifactLabel: 'SkydiveHudManager + inputTextSmart',
+        artifactValue: 'Clicked [14] "Create note" -> Typed "Mom is coming back" autonomously.',
         avatarMood: 'SPEAKING',
       },
       {
         id: 'sk-3',
-        stageType: 'ACT_OR_YIELD',
-        title: 'Hands-Free Control + Human Take-Over',
+        stageType: 'VOICE_SLEEP_MODE',
+        title: 'Long-Scroll Ready & Voice Sleep Standby',
         explanation:
-          'Executes skydive_act_on_screen taps with immediate post-action frame capture, yielding automatically if the user touches/scrolls manually or hits a safety checkpoint.',
-        artifactLabel: 'SkydiveSafetyGuard',
-        artifactValue: 'Action verified cleanly · Instant voice & text Steer ready.',
+          'Supports multi-page long scrolls (SCROLL_TO_TEXT) and exits cleanly into offline "Hey Nova" wake-word standby the instant you say "Nova sleep".',
+        artifactLabel: 'SleepCommandDetector + WakeWordManager',
+        artifactValue: 'Voice Sleep triggered -> Offline "Hey Nova" standby armed.',
         avatarMood: 'IDLE',
       },
     ],
@@ -486,7 +486,7 @@ Supported stage types in "stages":
 - PREPARE_EMAIL: {"type":"PREPARE_EMAIL","explanation":"Preparing email draft for your approval","emailTo":"optional@email.com","emailSubject":"Concise Subject","emailBodyTemplate":"Hi,\\n\\n{{summary}}\\n\\nBest regards,"}
 - READ_SCREEN: {"type":"READ_SCREEN","explanation":"Reading active screen context"}
 - CHECK_WEATHER: {"type":"CHECK_WEATHER","explanation":"Checking local weather","weatherLocation":"optional city or omit for user's current area","weatherTimeframe":"now|today|tomorrow|week"}
-- MANAGE_NOTES_TASKS: {"type":"MANAGE_NOTES_TASKS","explanation":"Updating or reading tasks & notes","notesAction":"ADD_TASKS|ADD_NOTE|GET_TASK|LIST_TASKS|LIST_NOTES|COMPLETE_TASK|DELETE_TASK|SHARE_EXTERNAL","noteItems":["item 1","item 2"],"noteTitle":"optional title","noteContent":"optional content","noteIndex":3,"noteAppName":"optional external notes app like Google Keep"}
+- MANAGE_NOTES_TASKS: {"type":"MANAGE_NOTES_TASKS","explanation":"Updating or reading tasks & notes","notesAction":"ADD_TASKS|ADD_NOTE|UPDATE_NOTE|APPEND_NOTE|GET_NOTE|DELETE_NOTE|GET_TASK|LIST_TASKS|LIST_NOTES|COMPLETE_TASK|DELETE_TASK|SHARE_EXTERNAL","noteItems":["item 1","item 2"],"noteTitle":"optional title","noteContent":"optional content","noteIndex":3,"noteAppName":"optional external notes app like Google Keep"} (Use UPDATE_NOTE or APPEND_NOTE to edit an existing note in place without creating duplicates.)
 - UI_AUTOMATION: {"type":"UI_AUTOMATION","explanation":"Navigating app interface","uiSteps":[...AutomationStep objects...]}
 - SAVE_MEMORY: {"type":"SAVE_MEMORY","memoryCategory":"USER_PREFERENCE","memoryTitle":"Title","memoryContent":"Fact","explanation":"Saving preference"}
 
@@ -757,43 +757,40 @@ EncryptedSharedPreferences.create(
   {
     number: '07',
     id: 'wakeword-live-vision',
-    title: 'Offline "Hey Nova" Wake Word, Gemini Live, Auto-Mute & Screen Vision',
-    subtitle: 'Sherpa-ONNX 2.0.4 standby, Doze self-healing, turn auto-mute & on-command screen eyes',
+    title: 'Offline "Hey Nova" Wake Word, Voice Sleep Mode, Auto-Mute & Screen Vision',
+    subtitle: 'Sherpa-ONNX 2.0.4 standby, "Nova sleep" deactivation, turn auto-mute & on-command screen eyes',
     modules: [
       'WakeWordService.kt',
-      'SherpaOnnxWakeWordEngine.kt',
+      'SleepCommandDetector.kt',
       'GeminiLiveVoiceProvider.kt',
       'LiveTurnAutoMuteController.kt',
       'LiveVoiceForegroundService.kt',
     ],
     summary:
-      'Hands-free offline "Hey Nova" wake-word detection launches Nova’s real-time Gemini Live voice companion & Two-Way Translator, featuring pause-based auto-mute, cross-app foreground persistence, and on-command visual screen inspection.',
+      'Hands-free offline "Hey Nova" wake-word detection launches Gemini Live & Two-Way Translator, while saying "Nova sleep" or "Sleep Nova" immediately halts active listening and returns cleanly to low-power offline standby.',
     howItWorks:
-      'WakeWordService runs continuous 16kHz PCM spotting via Sherpa-ONNX (Zipformer GigaSpeech 3.3M int8) with AudioRecordingCallback silence detection, Doze recovery, and synchronous AudioRecord handoff. During Gemini Live calls, LiveTurnAutoMuteController mutes ambient mic traffic 850ms after speech pauses until TurnComplete + playback drain end, while inspect_user_screen captures a fresh JPEG screenshot plus UI hierarchy on demand.',
+      'WakeWordService runs continuous 16kHz PCM spotting via Sherpa-ONNX (Zipformer GigaSpeech 3.3M int8) with Doze recovery and collision-free mic handoff. Mid-conversation, SleepCommandDetector intercepts "Nova sleep" / "Sleep Nova" on-device (ignoring unrelated sentences mentioning sleep) and calls WakeWordManager.enterVoiceSleepMode() to stop cloud streaming, hide the HUD/cursor, and re-arm offline wake-word standby.',
     highlights: [
-      '100% offline "Hey Nova" keyword spotting with collision-free mic handoff to Gemini Live',
+      '100% offline "Hey Nova" wake-word spotting paired with instant "Nova sleep" voice standby',
       'Two-Way Live Spoken Translator supporting English, Twi (Akan), French, Spanish & 7 more languages',
       'Turn-based Auto-Mute blocks background noise while Nova replies and unmutes immediately after',
       'On-command Screen Vision (inspect_user_screen) works seamlessly even while using other apps',
     ],
     codeSnippet: {
-      filename: 'app/src/main/java/com/nova/assistant/voice/LiveTurnAutoMuteController.kt',
+      filename: 'app/src/main/java/com/nova/assistant/domain/SleepCommandDetector.kt',
       language: 'kotlin',
-      code: `if (nowMs - lastSpeechDetectedAtMs >= pauseSilenceMs) {
-    engageAutoMute(nowMs, fromUserPause = true)
-    return AutoMuteDecision(
-        autoMutedChanged = true,
-        isAutoMuted = true,
-        shouldSendAudioStreamEnd = true
-    )
+      code: `fun isSleepCommand(transcript: String, customSleepPhrase: String? = null): Boolean {
+    val normalized = normalize(transcript)
+    if (normalized.isEmpty() || normalized.split(' ').size > 8) return false
+    return normalized in builtInSleepPhrases || normalized.contains("nova sleep") || normalized.contains("sleep nova")
 }`,
     },
   },
   {
     number: '08',
     id: 'weather-notes-tasks',
-    title: 'On-Demand Location Weather, Ordered Tasks & External Notes Apps',
-    subtitle: 'Battery-safe LocationManager + Open-Meteo forecasts, Room v4 notes_tasks & Keep/Notes export',
+    title: 'On-Demand Location Weather, In-Place Notes Editing & Ordered Tasks',
+    subtitle: 'Battery-safe LocationManager + Open-Meteo forecasts, Room v4 in-place note updates & Keep/Notes export',
     modules: [
       'LocationWeatherService.kt',
       'WeatherFormatter.kt',
@@ -802,29 +799,30 @@ EncryptedSharedPreferences.create(
       'MemoryScreen.kt',
     ],
     summary:
-      'Checks current and upcoming weather using zero-polling one-shot location fixes, and manages numbered task lists and notes across Room v4 and external apps like Google Keep, Samsung Notes, Notion, and Obsidian.',
+      'Checks current and upcoming weather using zero-polling one-shot location fixes, edits existing notes in place without duplicating them, and tracks numbered tasks across Room v4 and external notes apps.',
     howItWorks:
-      'LocationWeatherService reuses recent <=10 min location fixes before requesting a bounded 4.5s one-shot fix and caching Open-Meteo forecasts for 10 minutes on a ~1 km grid. NotesTasksHelper assigns monotonic positions (#1, #2, #3...) in notes_tasks, parses natural commands ("what is my third task?", "add these to my tasks..."), and InstalledAppsResolver.shareToNotesApp exports directly to installed notes apps.',
+      'LocationWeatherService reuses recent <=10 min fixes before requesting a bounded 4.5s one-shot fix with a 10-min 1 km Open-Meteo cache. NotesTasksHelper supports ordinal tasks (#1, #2, #3...) plus UPDATE_NOTE/APPEND_NOTE in-place editing (resolving notes by title or index and calling noteTaskDao.update instead of inserting duplicates).',
     highlights: [
       'Battery-conscious weather lookups via on-demand LocationManager + Geocoder + Open-Meteo',
+      'In-place UPDATE_NOTE and APPEND_NOTE modify existing Nova notes cleanly without duplicates',
       'Supports voice & chat queries by ordinal ("third task", "last task", "#3") & batch additions',
-      'Two-tab MemoryScreen separates ordered Tasks & Notes checklist from 6 Contextual Memory layers',
     ],
     codeSnippet: {
-      filename: 'app/src/main/java/com/nova/assistant/location/LocationWeatherService.kt',
+      filename: 'app/src/main/java/com/nova/assistant/domain/NotesTasksHelper.kt',
       language: 'kotlin',
-      code: `val fresh = requestSingleLocationFix(lm, activeProvider)
-if (fresh != null) return fresh
-return providerPriority
-    .mapNotNull { provider -> runCatching { lm.getLastKnownLocation(provider) }.getOrNull() }
-    .maxByOrNull { it.time }`,
+      code: `fun mergeUpdatedNoteContent(existingContent: String, incomingText: String, append: Boolean): String {
+    val cleanIncoming = incomingText.trim()
+    if (!append) return cleanIncoming
+    val existing = existingContent.trim()
+    return if (existing.isEmpty()) cleanIncoming else "$existing\\n$cleanIncoming"
+}`,
     },
   },
   {
     number: '09',
     id: 'skydive-screen-copilot',
-    title: 'ChatGPT Skydive-Style Live Audio-Visual Screen Co-Pilot',
-    subtitle: 'Continuous adaptive video + voice, visual HUD annotations, mid-task Steer & human take-over',
+    title: 'Autonomous Skydive Screen Co-Pilot & Visible AI Mouse Cursor',
+    subtitle: 'Direct multi-window clicking, 4-tier universal typing, long scrolling, batch chaining & mouse cursor overlay',
     modules: [
       'SkydiveModels.kt',
       'SkydiveEngineHelper.kt',
@@ -833,23 +831,23 @@ return providerPriority
       'GeminiLiveVoiceProvider.kt',
     ],
     summary:
-      'Streams the active Android screen into Gemini Live BiDi while maintaining simultaneous voice control, drawing non-blocking visual rings/boxes/arrows over third-party apps, supporting Balanced & Turbo speed tiers, and yielding on user touch.',
+      'Glides a live computer-mouse AI cursor across any third-party Android app to click indexed buttons, type reliably in notes/WebViews, perform true multi-page long scrolls, and chain complex tasks autonomously from start to finish.',
     howItWorks:
-      'SkydiveFrameStreamPolicy deduplicates static screens via CRC32+size hashing, enforces a 6s keepalive, backs off cleanly on Android takeScreenshot throttling, and forces an immediate fresh frame right after skydive_act_on_screen runs. SkydiveHudManager hosts a touch-passthrough Compose annotation overlay paired with a draggable control pill for Pause/Resume, Balanced/Turbo switching, inline text Steer, and Safety Check approvals.',
+      'NovaAccessibilityService scans all interactive windows to build an indexed UI element map ([id] Role "label" @(x,y)). Synchronous skydive_act_on_screen executes single or batched steps (up to 8) while SkydiveCursorLayer animates the cursor arrow, click ripples, and drag trails. Universal inputTextSmart() handles dynamic focus polling + Clipboard ACTION_PASTE fallback so typing works in Samsung Notes, Keep, Notion, and Chrome.',
     highlights: [
-      'Full-duplex voice + parallel non-blocking skydive_act_on_screen & skydive_annotate_screen tools',
-      'Dual-window overlay draws TARGET_RING, BOX_HIGHLIGHT, ARROW_SWIPE, TAP_RIPPLE & TEACH_CALLOUT',
-      'Automatic user take-over yield (PAUSED_USER_TAKEOVER) plus SkydiveSafetyGuard approval gates',
+      'Visible AI Mouse Cursor glides to targets, clicks with sonar ripples, and draws long-scroll drag trails',
+      'Autonomous Observe -> Act -> Verify -> Continue loop completes multi-step goals without stopping halfway',
+      '4-tier inputTextSmart typing + multi-page performLongScroll & SCROLL_TO_TEXT across third-party apps',
     ],
     codeSnippet: {
       filename: 'app/src/main/java/com/nova/assistant/domain/SkydiveEngineHelper.kt',
       language: 'kotlin',
-      code: `val wasSameHash = lastFrameHash == frameHash
-if (!wasSameHash || forceRefresh || keepaliveDue) {
-    lastFrameHash = frameHash
-    lastSentAtMs = nowMs
-    return FrameStreamDecision.SEND_FRAME
-}`,
+      code: `fun computeScrollStrokeNorm(direction: ScrollDirection, distance: String?): List<Float> =
+    when (direction) {
+        ScrollDirection.DOWN -> if (distance == "long") listOf(500f, 845f, 500f, 135f) else listOf(500f, 760f, 500f, 220f)
+        ScrollDirection.UP -> if (distance == "long") listOf(500f, 155f, 500f, 865f) else listOf(500f, 240f, 500f, 780f)
+        else -> listOf(820f, 500f, 180f, 500f)
+    }`,
     },
   },
 ];

@@ -59,6 +59,7 @@ enum class WakeWordTimeoutPhase {
 data class WakeWordSettings(
     val enabled: Boolean = false,
     val wakePhrase: String = DEFAULT_WAKE_PHRASE,
+    val sleepPhrase: String = DEFAULT_SLEEP_PHRASE,
     val sensitivity: WakeWordSensitivity = WakeWordSensitivity.BALANCED,
     val cooldownMs: Long = DEFAULT_COOLDOWN_MS,
     val conversationTimeoutSec: Int = DEFAULT_CONVERSATION_TIMEOUT_SEC,
@@ -71,6 +72,7 @@ data class WakeWordSettings(
 ) {
     companion object {
         const val DEFAULT_WAKE_PHRASE = "Hey Nova"
+        const val DEFAULT_SLEEP_PHRASE = "Nova sleep"
         const val DEFAULT_COOLDOWN_MS = 3_500L
         const val DEFAULT_CONVERSATION_TIMEOUT_SEC = 25
         const val DEFAULT_TIMEOUT_GRACE_SEC = 8

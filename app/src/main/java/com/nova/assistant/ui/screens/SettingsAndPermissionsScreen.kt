@@ -1189,6 +1189,30 @@ fun SettingsAndPermissionsScreen(
                         )
                     }
 
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Skydive AI mouse cursor",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = NovaTextPrimary
+                            )
+                            Text(
+                                text = "Shows a live mouse-like pointer that glides to buttons, clicks, drags on long scrolls, and indicates typing across apps.",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = NovaTextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = settings.skydiveCursorEnabled,
+                            onCheckedChange = { enabled ->
+                                coordinator.setSkydiveCursorEnabled(enabled)
+                            }
+                        )
+                    }
+
                     Column {
                         val liveSpeedRounded = ((settings.geminiLiveSpeed * 100f).roundToInt() / 100f)
                         Text(

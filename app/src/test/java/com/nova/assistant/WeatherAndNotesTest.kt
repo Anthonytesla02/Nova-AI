@@ -153,4 +153,60 @@ class WeatherAndNotesTest {
 
         assertNull(NotesTasksHelper.parseDirectCommand("Tell me a joke about robots"))
     }
+
+    @Test
+    fun resolvesAndUpdatesExistingNotesInPlaceWithoutCreatingDuplicates() {
+        val now = 1_700_000_000_000L
+        val entries = listOf(
+            NoteTaskEntity(
+                id = 10,
+                entryType = NoteTaskType.NOTE.name,
+                title = "Shopping List",
+                content = "Bread\nButter",
+                createdAt = now - 5_000L,
+                updatedAt = now - 5_000L
+            ),
+            NoteTaskEntity(
+                id = 11,
+                entryType = NoteTaskType.NOTE.name,
+                title = "Family Reminder",
+                content = "Call Auntie",
+                createdAt = now,
+                updatedAt = now
+            )
+        )
+
+        val byTitle = NotesTasksHelper.resolveNoteByIndexOrQuery(entries, index = null, query = "shopping")
+        assertEquals(10L, byTitle?.id)
+
+        val latest = NotesTasksHelper.resolveNoteByIndexOrQuery(entries, index = -1, query = null)
+        assertEquals(11L, latest?.id)
+
+        val appended = NotesTasksHelper.mergeUpdatedNoteContent("Bread\nButter", "Eggs and Milk", append = true)
+        assertEquals("Bread\nButter\nEggs and Milk", appended)
+
+        val replaced = NotesTasksHelper.mergeUpdatedNoteContent("Bread\nButter", "Only Milk", append = false)
+        assertEquals("Only Milk", replaced)
+
+        val appendCmd = NotesTasksHelper.parseDirectCommand("Add eggs and milk to my shopping note")
+        assertTrue(appendCmd is DirectNotesCommand.UpdateNote)
+        val u1 = appendCmd as DirectNotesCommand.UpdateNote
+        assertTrue(u1.append)
+        assertEquals("shopping", u1.titleQuery)
+        assertEquals("eggs and milk", u1.newContent)
+
+        val editCmd = NotesTasksHelper.parseDirectCommand("Edit my last note to say Mom is coming back")
+        assertTrue(editCmd is DirectNotesCommand.UpdateNote)
+        val u2 = editCmd as DirectNotesCommand.UpdateNote
+        assertEquals(-1, u2.index)
+        assertEquals("Mom is coming back", u2.newContent)
+
+        val readCmd = NotesTasksHelper.parseDirectCommand("Read my shopping note")
+        assertTrue(readCmd is DirectNotesCommand.GetNote)
+        assertEquals("shopping", (readCmd as DirectNotesCommand.GetNote).query)
+
+        val deleteCmd = NotesTasksHelper.parseDirectCommand("Delete my shopping note")
+        assertTrue(deleteCmd is DirectNotesCommand.DeleteNote)
+        assertEquals("shopping", (deleteCmd as DirectNotesCommand.DeleteNote).query)
+    }
 }

@@ -182,5 +182,98 @@ class SkydiveSystemTest {
             SkydiveScreenAction(action = SkydiveActionType.SCROLL, direction = "DOWN", caption = "Scrolling results")
         )
         assertFalse(safeScroll.requiresApproval)
+
+        val safeScrollToText = SkydiveSafetyGuard.evaluate(
+            SkydiveScreenAction(action = SkydiveActionType.SCROLL_TO_TEXT, targetText = "Cheapest item")
+        )
+        assertFalse(safeScrollToText.requiresApproval)
+    }
+
+    @Test
+    fun formatsIndexedUiMapAndParsesMultiStepBatchAndLongScrollArgs() {
+        val elements = listOf(
+            com.nova.assistant.domain.SkydiveUiElement(
+                id = 1,
+                label = "Create note",
+                role = "FAB",
+                viewId = "fab_add",
+                xNorm = 880f,
+                yNorm = 910f,
+                isClickable = true
+            ),
+            com.nova.assistant.domain.SkydiveUiElement(
+                id = 2,
+                label = "Note content",
+                role = "Input",
+                viewId = "note_body",
+                xNorm = 500f,
+                yNorm = 420f,
+                isEditable = true,
+                isFocused = true
+            )
+        )
+        val uiMap = SkydiveEngineHelper.formatIndexedUiMap("com.samsung.android.app.notes", elements)
+        assertTrue(uiMap.contains("com.samsung.android.app.notes"))
+        assertTrue(uiMap.contains("[1] FAB \"Create note\" @(880,910) [clickable #fab_add]"))
+        assertTrue(uiMap.contains("[2] Input \"Note content\" @(500,420) [editable,focused #note_body]"))
+
+        val longScroll = SkydiveEngineHelper.parseSkydiveActionArgs(
+            mapOf(
+                "action" to "SCROLL",
+                "direction" to "DOWN",
+                "distance" to "long",
+                "repeat" to "3"
+            )
+        )
+        assertEquals(SkydiveActionType.SCROLL, longScroll.action)
+        assertEquals("long", longScroll.distance)
+        assertEquals(3, longScroll.repeat)
+
+        val longStroke = SkydiveEngineHelper.computeScrollStrokeNorm(
+            com.nova.assistant.domain.ScrollDirection.DOWN,
+            "long"
+        )
+        assertTrue(longStroke[1] - longStroke[3] > 650f)
+
+        val batchArgs = SkydiveEngineHelper.parseSkydiveActionArgs(
+            mapOf(
+                "action" to "TAP",
+                "steps" to """[{"action":"TAP","elementId":1,"targetText":"Create note"},{"action":"TYPE_TEXT","elementId":2,"text":"Mom is coming back","append":true}]"""
+            )
+        )
+        val parsedBatch = SkydiveEngineHelper.parseBatchSteps(batchArgs.stepsJson)
+        assertEquals(2, parsedBatch.size)
+        assertEquals(SkydiveActionType.TAP, parsedBatch[0].action)
+        assertEquals(1, parsedBatch[0].elementId)
+        assertEquals(SkydiveActionType.TYPE_TEXT, parsedBatch[1].action)
+        assertEquals("Mom is coming back", parsedBatch[1].text)
+        assertTrue(parsedBatch[1].append)
+    }
+
+    @Test
+    fun detectsVoiceSleepPhrasesWithoutFalsePositivesOnLongSentences() {
+        assertTrue(com.nova.assistant.domain.SleepCommandDetector.isSleepCommand("Nova sleep"))
+        assertTrue(com.nova.assistant.domain.SleepCommandDetector.isSleepCommand("Hey, Sleep Nova!"))
+        assertTrue(com.nova.assistant.domain.SleepCommandDetector.isSleepCommand("Go to sleep Nova"))
+        assertTrue(com.nova.assistant.domain.SleepCommandDetector.isSleepCommand("Okay Nova, go to sleep now"))
+        assertTrue(
+            com.nova.assistant.domain.SleepCommandDetector.isSleepCommand(
+                "Night night assistant",
+                customSleepPhrase = "Night night assistant"
+            )
+        )
+
+        // Must NOT trigger during ordinary conversations mentioning sleep
+        assertFalse(
+            com.nova.assistant.domain.SleepCommandDetector.isSleepCommand(
+                "I couldn't sleep well last night because of the rain outside"
+            )
+        )
+        assertFalse(
+            com.nova.assistant.domain.SleepCommandDetector.isSleepCommand(
+                "How many hours of sleep should adults get every night?"
+            )
+        )
+        assertFalse(com.nova.assistant.domain.SleepCommandDetector.isSleepCommand(""))
     }
 }

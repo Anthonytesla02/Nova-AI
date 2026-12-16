@@ -8,6 +8,10 @@ import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -32,6 +36,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -62,8 +67,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -77,6 +85,8 @@ import com.nova.assistant.accessibility.NovaAccessibilityService
 import com.nova.assistant.domain.PendingSkydiveApproval
 import com.nova.assistant.domain.SkydiveAnnotation
 import com.nova.assistant.domain.SkydiveAnnotationKind
+import com.nova.assistant.domain.SkydiveCursorPhase
+import com.nova.assistant.domain.SkydiveCursorState
 import com.nova.assistant.domain.SkydiveEngineHelper
 import com.nova.assistant.domain.SkydiveSpeedTier
 import com.nova.assistant.domain.SkydiveState
@@ -95,6 +105,7 @@ import com.nova.assistant.ui.theme.NovaTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.atan2
@@ -105,8 +116,8 @@ import kotlin.math.sin
 
 /**
  * Renders ChatGPT Skydive-style system-wide visual overlays across ANY Android app:
- * 1) Full-screen touch-passthrough annotation canvas (target rings, boxes, swipe arrows, callouts)
- * 2) Draggable interactive Control Pill (status, Pause/Take Over, Resume, Steer text redirect, Safety Gate)
+ * 1) Full-screen touch-passthrough annotation + fluid AI mouse cursor canvas
+ * 2) Draggable interactive Control Pill (status, Pause/Take Over, Resume, Steer text redirect, Sleep, Safety Gate)
  *
  * Uses AccessibilityService's TYPE_ACCESSIBILITY_OVERLAY when active (works without requiring extra overlay
  * setup) and falls back cleanly to TYPE_APPLICATION_OVERLAY if overlay permission is granted.
@@ -115,12 +126,14 @@ class SkydiveHudManager(
     private val appContext: Context,
     private val statusFlow: StateFlow<SkydiveStatusSnapshot>,
     private val annotationsFlow: StateFlow<List<SkydiveAnnotation>>,
+    private val cursorFlow: StateFlow<SkydiveCursorState>,
     private val pendingApprovalFlow: StateFlow<PendingSkydiveApproval?>,
     private val onTogglePause: () -> Unit,
     private val onToggleSpeedTier: () -> Unit,
     private val onSteerText: (String) -> Unit,
     private val onApproveAction: () -> Unit,
     private val onDeclineAction: () -> Unit,
+    private val onSleepNova: () -> Unit,
     private val onStopSkydive: () -> Unit
 ) {
     private var activeWindowManager: WindowManager? = null
@@ -231,10 +244,16 @@ class SkydiveHudManager(
             setViewTreeSavedStateRegistryOwner(owner)
             setContent {
                 NovaTheme {
-                    SkydiveAnnotationLayer(
-                        statusFlow = statusFlow,
-                        annotationsFlow = annotationsFlow
-                    )
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        SkydiveAnnotationLayer(
+                            statusFlow = statusFlow,
+                            annotationsFlow = annotationsFlow
+                        )
+                        SkydiveCursorLayer(
+                            statusFlow = statusFlow,
+                            cursorFlow = cursorFlow
+                        )
+                    }
                 }
             }
         }
@@ -340,6 +359,7 @@ class SkydiveHudManager(
                         },
                         onApproveAction = onApproveAction,
                         onDeclineAction = onDeclineAction,
+                        onSleepNova = onSleepNova,
                         onStopSkydive = onStopSkydive
                     )
                 }
@@ -348,6 +368,260 @@ class SkydiveHudManager(
         container.addView(compose)
         wm.addView(container, params)
         pillContainer = container
+    }
+}
+
+/**
+ * Fluid computer-mouse-style AI cursor that glides smoothly to UI targets, visually depresses
+ * on click/double-click/long-press, draws a live drag line during scrolls/swipes, and displays
+ * a typing caret indicator when filling fields.
+ */
+@Composable
+private fun SkydiveCursorLayer(
+    statusFlow: StateFlow<SkydiveStatusSnapshot>,
+    cursorFlow: StateFlow<SkydiveCursorState>
+) {
+    val status by statusFlow.collectAsState()
+    val cursor by cursorFlow.collectAsState()
+
+    if (!status.cursorEnabled || !cursor.visible || cursor.phase == SkydiveCursorPhase.HIDDEN) return
+
+    val animX = remember { Animatable(cursor.xNorm) }
+    val animY = remember { Animatable(cursor.yNorm) }
+    val clickRingProgress = remember { Animatable(0f) }
+
+    val glideDurationMs = when (cursor.phase) {
+        SkydiveCursorPhase.DRAGGING -> 280
+        SkydiveCursorPhase.MOVING -> 230
+        else -> 160
+    }
+
+    LaunchedEffect(cursor.xNorm, cursor.yNorm, cursor.phase) {
+        launch {
+            animX.animateTo(
+                targetValue = cursor.xNorm.coerceIn(10f, 990f),
+                animationSpec = tween(durationMillis = glideDurationMs, easing = FastOutSlowInEasing)
+            )
+        }
+        launch {
+            animY.animateTo(
+                targetValue = cursor.yNorm.coerceIn(10f, 990f),
+                animationSpec = tween(durationMillis = glideDurationMs, easing = FastOutSlowInEasing)
+            )
+        }
+    }
+
+    LaunchedEffect(cursor.actionToken, cursor.phase) {
+        if (cursor.phase in setOf(
+                SkydiveCursorPhase.CLICKING,
+                SkydiveCursorPhase.DOUBLE_CLICKING,
+                SkydiveCursorPhase.LONG_PRESSING
+            )
+        ) {
+            clickRingProgress.snapTo(0f)
+            clickRingProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = if (cursor.phase == SkydiveCursorPhase.LONG_PRESSING) 620 else 360,
+                    easing = FastOutSlowInEasing
+                )
+            )
+        } else {
+            clickRingProgress.snapTo(0f)
+        }
+    }
+
+    val pressScale by animateFloatAsState(
+        targetValue = when (cursor.phase) {
+            SkydiveCursorPhase.CLICKING, SkydiveCursorPhase.DOUBLE_CLICKING -> 0.84f
+            SkydiveCursorPhase.LONG_PRESSING -> 0.80f
+            SkydiveCursorPhase.DRAGGING -> 0.92f
+            else -> 1f
+        },
+        animationSpec = tween(durationMillis = 100),
+        label = "cursor_scale"
+    )
+
+    val cursorAccent = when (cursor.phase) {
+        SkydiveCursorPhase.TYPING -> NovaEmerald
+        SkydiveCursorPhase.LONG_PRESSING -> NovaAmber
+        SkydiveCursorPhase.DRAGGING -> NovaIndigo
+        else -> NovaCyan
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width.roundToInt().coerceAtLeast(1)
+            val h = size.height.roundToInt().coerceAtLeast(1)
+            val (tipX, tipY) = SkydiveEngineHelper.normalizedToPixels(
+                xNorm = animX.value,
+                yNorm = animY.value,
+                screenWidthPx = w,
+                screenHeightPx = h,
+                edgePaddingPx = 4f
+            )
+
+            // Drag path trail during scrolling or swiping
+            if (cursor.phase == SkydiveCursorPhase.DRAGGING &&
+                cursor.dragStartXNorm != null &&
+                cursor.dragStartYNorm != null
+            ) {
+                val (dsx, dsy) = SkydiveEngineHelper.normalizedToPixels(
+                    xNorm = cursor.dragStartXNorm,
+                    yNorm = cursor.dragStartYNorm,
+                    screenWidthPx = w,
+                    screenHeightPx = h,
+                    edgePaddingPx = 4f
+                )
+                drawCircle(
+                    color = cursorAccent.copy(alpha = 0.35f),
+                    radius = 7.dp.toPx(),
+                    center = Offset(dsx, dsy)
+                )
+                drawLine(
+                    color = cursorAccent.copy(alpha = 0.85f),
+                    start = Offset(dsx, dsy),
+                    end = Offset(tipX, tipY),
+                    strokeWidth = 3.2.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f), 0f)
+                )
+            }
+
+            // Click / Double-click / Long-press sonar pulse centered on pointer tip
+            val ringP = clickRingProgress.value
+            if (ringP > 0.01f && ringP < 0.99f) {
+                val ringRadius = (10f + ringP * 34f).dp.toPx()
+                val ringAlpha = (1f - ringP).coerceIn(0f, 1f)
+                drawCircle(
+                    color = cursorAccent.copy(alpha = ringAlpha * 0.24f),
+                    radius = ringRadius,
+                    center = Offset(tipX, tipY)
+                )
+                drawCircle(
+                    color = cursorAccent.copy(alpha = ringAlpha * 0.95f),
+                    radius = ringRadius,
+                    center = Offset(tipX, tipY),
+                    style = Stroke(width = 2.6.dp.toPx())
+                )
+                if (cursor.phase == SkydiveCursorPhase.DOUBLE_CLICKING && ringP > 0.25f) {
+                    val secondP = ((ringP - 0.25f) / 0.75f).coerceIn(0f, 1f)
+                    drawCircle(
+                        color = Color.White.copy(alpha = (1f - secondP) * 0.85f),
+                        radius = (8f + secondP * 26f).dp.toPx(),
+                        center = Offset(tipX, tipY),
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                }
+            }
+
+            // Soft precision glow directly beneath the pointer tip
+            drawCircle(
+                color = cursorAccent.copy(alpha = 0.22f),
+                radius = 16.dp.toPx(),
+                center = Offset(tipX + 6.dp.toPx(), tipY + 10.dp.toPx())
+            )
+
+            // Crisp vector desktop-style arrow cursor anchored at exact (tipX, tipY)
+            val s = 1.15.dp.toPx() * pressScale
+            val pointerPath = Path().apply {
+                moveTo(tipX, tipY)
+                lineTo(tipX, tipY + 23f * s)
+                lineTo(tipX + 6.2f * s, tipY + 17.5f * s)
+                lineTo(tipX + 10.6f * s, tipY + 26.5f * s)
+                lineTo(tipX + 14.2f * s, tipY + 24.8f * s)
+                lineTo(tipX + 9.8f * s, tipY + 15.8f * s)
+                lineTo(tipX + 17.6f * s, tipY + 15.8f * s)
+                close()
+            }
+
+            // Subtle drop shadow
+            withTransform({
+                translate(left = 2.dp.toPx(), top = 2.5.dp.toPx())
+            }) {
+                drawPath(
+                    path = pointerPath,
+                    color = Color.Black.copy(alpha = 0.45f)
+                )
+            }
+
+            // Obsidian body
+            drawPath(
+                path = pointerPath,
+                color = NovaObsidian
+            )
+
+            // High-contrast crisp white rim
+            drawPath(
+                path = pointerPath,
+                color = Color.White,
+                style = Stroke(
+                    width = 2.2.dp.toPx(),
+                    join = StrokeJoin.Round,
+                    cap = StrokeCap.Round
+                )
+            )
+
+            // Luminous cyan/emerald precision dot at pointer tip
+            drawCircle(
+                color = cursorAccent,
+                radius = 3.2.dp.toPx(),
+                center = Offset(tipX, tipY)
+            )
+        }
+
+        // Compact floating action badge right next to the cursor pointer
+        val label = cursor.label?.takeIf { it.isNotBlank() }
+        if (label != null) {
+            val metrics = androidx.compose.ui.platform.LocalContext.current.resources.displayMetrics
+            val wPx = metrics.widthPixels.coerceAtLeast(1)
+            val hPx = metrics.heightPixels.coerceAtLeast(1)
+            val (px, py) = SkydiveEngineHelper.normalizedToPixels(
+                xNorm = animX.value,
+                yNorm = animY.value,
+                screenWidthPx = wPx,
+                screenHeightPx = hPx,
+                edgePaddingPx = 8f
+            )
+            val placeLeft = px > wPx * 0.62f
+            val badgeX = if (placeLeft) {
+                (px - 230f).roundToInt().coerceIn(14, (wPx - 250).coerceAtLeast(14))
+            } else {
+                (px + 34f).roundToInt().coerceIn(14, (wPx - 250).coerceAtLeast(14))
+            }
+            val badgeY = (py + 28f).roundToInt().coerceIn(28, (hPx - 110).coerceAtLeast(28))
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = NovaObsidian.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, cursorAccent.copy(alpha = 0.85f)),
+                shadowElevation = 5.dp,
+                modifier = Modifier
+                    .offset { IntOffset(badgeX, badgeY) }
+                    .widthIn(max = 200.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(cursorAccent)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NovaTextPrimary,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -389,7 +663,7 @@ private fun SkydiveAnnotationLayer(
 
                 when (ann.kind) {
                     SkydiveAnnotationKind.TAP_RIPPLE -> {
-                        val radius = 18.dp.toPx() + lifeFrac * 42.dp.toPx()
+                        val radius = 16.dp.toPx() + lifeFrac * 38.dp.toPx()
                         val alpha = (1f - lifeFrac) * 0.85f
                         drawCircle(
                             color = accent.copy(alpha = alpha * 0.22f),
@@ -404,7 +678,7 @@ private fun SkydiveAnnotationLayer(
                         )
                         drawCircle(
                             color = Color.White.copy(alpha = alpha),
-                            radius = 6.dp.toPx(),
+                            radius = 5.dp.toPx(),
                             center = Offset(cx, cy)
                         )
                     }
@@ -422,7 +696,6 @@ private fun SkydiveAnnotationLayer(
                             center = Offset(cx, cy),
                             style = Stroke(width = 3.dp.toPx())
                         )
-                        // Crosshair ticks
                         val tickInner = ringRadius - 5.dp.toPx()
                         val tickOuter = ringRadius + 7.dp.toPx()
                         for (angleDeg in listOf(0f, 90f, 180f, 270f)) {
@@ -505,7 +778,6 @@ private fun SkydiveAnnotationLayer(
             }
         }
 
-        // Crisp floating callout badges positioned safely near annotated targets
         val metrics = androidx.compose.ui.platform.LocalContext.current.resources.displayMetrics
         val wPx = metrics.widthPixels.coerceAtLeast(1)
         val hPx = metrics.heightPixels.coerceAtLeast(1)
@@ -556,6 +828,7 @@ private fun SkydiveControlPillCard(
     onSteerSubmit: (String) -> Unit,
     onApproveAction: () -> Unit,
     onDeclineAction: () -> Unit,
+    onSleepNova: () -> Unit,
     onStopSkydive: () -> Unit
 ) {
     val status by statusFlow.collectAsState()
@@ -587,7 +860,7 @@ private fun SkydiveControlPillCard(
         color = NovaObsidian.copy(alpha = 0.94f),
         border = BorderStroke(1.2.dp, badgeColor.copy(alpha = 0.72f)),
         shadowElevation = 10.dp,
-        modifier = Modifier.widthIn(min = 250.dp, max = 338.dp)
+        modifier = Modifier.widthIn(min = 258.dp, max = 352.dp)
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
             Row(
@@ -650,17 +923,17 @@ private fun SkydiveControlPillCard(
                     }
                 }
 
-                Spacer(modifier = Modifier.width(4.dp))
+                Spacer(modifier = Modifier.width(2.dp))
 
                 IconButton(
                     onClick = onTogglePause,
-                    modifier = Modifier.size(30.dp)
+                    modifier = Modifier.size(28.dp)
                 ) {
                     Icon(
                         imageVector = if (status.isPausedByUser) Icons.Default.PlayArrow else Icons.Default.Pause,
                         contentDescription = if (status.isPausedByUser) "Resume Skydive" else "Take Over / Pause Skydive",
                         tint = if (status.isPausedByUser) NovaEmerald else NovaAmber,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(17.dp)
                     )
                 }
 
@@ -669,25 +942,37 @@ private fun SkydiveControlPillCard(
                         steerExpanded = !steerExpanded
                         onSteerExpandedChanged(steerExpanded)
                     },
-                    modifier = Modifier.size(30.dp)
+                    modifier = Modifier.size(28.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Edit,
                         contentDescription = "Steer with text",
                         tint = if (steerExpanded) NovaCyan else NovaTextSecondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = onSleepNova,
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DarkMode,
+                        contentDescription = "Put Nova to sleep",
+                        tint = NovaIndigo,
                         modifier = Modifier.size(16.dp)
                     )
                 }
 
                 IconButton(
                     onClick = onStopSkydive,
-                    modifier = Modifier.size(30.dp)
+                    modifier = Modifier.size(28.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Stop Skydive",
                         tint = NovaCoral,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(17.dp)
                     )
                 }
             }

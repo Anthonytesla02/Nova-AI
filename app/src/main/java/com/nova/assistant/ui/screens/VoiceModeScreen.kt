@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LocationOn
@@ -54,6 +55,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -477,6 +479,63 @@ fun VoiceModeScreen(
                         )
                     }
                 }
+
+                Surface(
+                    onClick = { coordinator.setSkydiveCursorEnabled(!skydiveStatus.cursorEnabled) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (skydiveStatus.cursorEnabled) NovaCyan.copy(alpha = 0.14f) else NovaSurface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (skydiveStatus.cursorEnabled) NovaCyan.copy(alpha = 0.5f) else NovaSurfaceBorder
+                    )
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.TouchApp,
+                            contentDescription = null,
+                            tint = if (skydiveStatus.cursorEnabled) NovaCyan else NovaTextSecondary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (skydiveStatus.cursorEnabled) "Cursor: ON" else "Cursor: OFF",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (skydiveStatus.cursorEnabled) NovaCyan else NovaTextSecondary,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            if (sessionMode == VoiceSessionMode.COMPANION || sessionMode == VoiceSessionMode.SKYDIVE_COPILOT) {
+                Surface(
+                    onClick = { coordinator.enterVoiceSleepMode("Sleep chip tapped") },
+                    shape = RoundedCornerShape(12.dp),
+                    color = NovaIndigo.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, NovaIndigo.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DarkMode,
+                            contentDescription = null,
+                            tint = NovaIndigo,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Sleep",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = NovaTextPrimary,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
 
             if (sessionMode == VoiceSessionMode.COMPANION) {
@@ -884,9 +943,9 @@ fun VoiceModeScreen(
                                 VoiceSessionMode.LIVE_TRANSLATOR ->
                                     "Two-way live translations will appear here as each person speaks."
                                 VoiceSessionMode.SKYDIVE_COPILOT ->
-                                    "Tap 'Watch Over Apps' or speak a task — Skydive streams your screen, highlights UI elements, and acts hands-free."
+                                    "Tap 'Watch Over Apps' or speak a multi-step task — Skydive glides its AI mouse cursor to click buttons, type text, and long-scroll across apps. Say \"Nova sleep\" anytime to return to standby."
                                 else ->
-                                    "Start speaking anytime — Nova responds conversationally and listens continuously."
+                                    "Start speaking anytime — Nova responds conversationally and listens continuously. Say \"Nova sleep\" to pause into offline wake-word standby."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = NovaTextSecondary

@@ -1,5 +1,13 @@
 package com.nova.assistant.domain
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 enum class FrameStreamDecision {
@@ -16,14 +24,20 @@ data class SafetyCheckResult(
 /**
  * Pure Kotlin helpers for ChatGPT Skydive-style live Android Co-Pilot:
  * - Normalized 0..1000 display coordinate projection
+ * - Indexed interactive UI map formatting (Set-of-Mark style)
+ * - Atomic multi-step batch parsing & single action argument parsing
  * - Adaptive live video frame rate throttling & duplicate-frame filtering
  * - Safety checkpoints before high-stakes screen actions
- * - Live tool call argument parsing
  */
 object SkydiveEngineHelper {
 
     const val KEEPALIVE_FRAME_INTERVAL_MS = 6_000L
     const val RATE_LIMIT_BACKOFF_MS = 1_350L
+
+    private val lenientJson = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
 
     fun normalizedToPixels(
         xNorm: Float,
@@ -45,10 +59,32 @@ object SkydiveEngineHelper {
         return px to py
     }
 
+    fun pixelsToNormalized(
+        px: Float,
+        py: Float,
+        screenWidthPx: Int,
+        screenHeightPx: Int
+    ): Pair<Float, Float> {
+        val safeW = screenWidthPx.coerceAtLeast(1).toFloat()
+        val safeH = screenHeightPx.coerceAtLeast(1).toFloat()
+        val xNorm = ((px / safeW) * 1000f).coerceIn(0f, 1000f)
+        val yNorm = ((py / safeH) * 1000f).coerceIn(0f, 1000f)
+        return xNorm to yNorm
+    }
+
     fun parseSkydiveActionArgs(args: Map<String, String>): SkydiveScreenAction {
-        val action = SkydiveActionType.fromRaw(args["action"])
+        val rawAction = args["action"]
+        val action = SkydiveActionType.fromRaw(rawAction)
+        val isExplicitLongScroll = rawAction?.trim()?.equals("LONG_SCROLL", ignoreCase = true) == true
+        val parsedRepeat = args["repeat"]?.toFloatOrNull()?.roundToInt()?.coerceIn(1, 6)
+            ?: args["pages"]?.toFloatOrNull()?.roundToInt()?.coerceIn(1, 6)
+            ?: if (isExplicitLongScroll) 2 else 1
+        val parsedDistance = args["distance"]?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+            ?: if (isExplicitLongScroll) "long" else null
+
         return SkydiveScreenAction(
             action = action,
+            elementId = args["elementId"]?.toFloatOrNull()?.roundToInt()?.takeIf { it > 0 },
             xNorm = args["x"]?.toFloatOrNull()?.coerceIn(0f, 1000f),
             yNorm = args["y"]?.toFloatOrNull()?.coerceIn(0f, 1000f),
             endXNorm = args["endX"]?.toFloatOrNull()?.coerceIn(0f, 1000f),
@@ -56,11 +92,93 @@ object SkydiveEngineHelper {
             text = args["text"]?.takeIf { it.isNotEmpty() },
             appName = args["appName"]?.takeIf { it.isNotBlank() },
             direction = args["direction"]?.takeIf { it.isNotBlank() },
+            distance = parsedDistance,
+            repeat = parsedRepeat,
             targetText = args["targetText"]?.takeIf { it.isNotBlank() },
             targetViewId = args["targetViewId"]?.takeIf { it.isNotBlank() },
             caption = args["caption"]?.takeIf { it.isNotBlank() },
-            submit = args["submit"]?.equals("true", ignoreCase = true) == true
+            submit = args["submit"]?.equals("true", ignoreCase = true) == true,
+            append = args["append"]?.equals("true", ignoreCase = true) == true,
+            replace = args["replace"]?.equals("true", ignoreCase = true) == true,
+            stepsJson = args["steps"]?.trim()?.takeIf { it.startsWith("[") }
         )
+    }
+
+    fun parseBatchSteps(stepsJson: String?): List<SkydiveScreenAction> {
+        val raw = stepsJson?.trim().orEmpty()
+        if (!raw.startsWith("[")) return emptyList()
+        val arr: JsonArray = runCatching {
+            lenientJson.parseToJsonElement(raw).jsonArray
+        }.getOrNull() ?: return emptyList()
+
+        return arr.take(8).mapNotNull { el ->
+            val obj = runCatching { el.jsonObject }.getOrNull() ?: return@mapNotNull null
+            val map = buildMap<String, String> {
+                obj.forEach { (k, v) ->
+                    val text = when (v) {
+                        is JsonPrimitive -> v.contentOrNull.orEmpty()
+                        else -> v.toString()
+                    }
+                    if (text.isNotEmpty()) put(k, text)
+                }
+            }
+            if (map["action"].isNullOrBlank()) null else parseSkydiveActionArgs(map)
+        }
+    }
+
+    fun formatIndexedUiMap(
+        packageName: String?,
+        elements: List<SkydiveUiElement>,
+        maxElements: Int = 40
+    ): String {
+        val pkg = packageName?.takeIf { it.isNotBlank() } ?: "unknown"
+        if (elements.isEmpty()) {
+            return "Active package: $pkg\nNo indexed accessibility elements exposed on this screen (use visual x,y coordinates)."
+        }
+        return buildString {
+            append("Active package: $pkg\n")
+            append("Interactive UI elements (prefer passing elementId or exact @(x,y) center):\n")
+            elements.take(maxElements).forEach { el ->
+                val traits = buildList {
+                    if (el.isEditable) add("editable")
+                    if (el.isFocused) add("focused")
+                    if (el.isClickable) add("clickable")
+                    if (el.isScrollable) add("scrollable")
+                }.joinToString(",")
+                val idSuffix = el.viewId?.takeIf { it.isNotBlank() }?.let { " #$it" }.orEmpty()
+                val traitPart = if (traits.isNotEmpty()) " [$traits$idSuffix]" else idSuffix
+                append("[${el.id}] ${el.role} \"${el.label.take(64)}\" @(${el.xNorm.roundToInt()},${el.yNorm.roundToInt()})$traitPart\n")
+            }
+        }.trimEnd()
+    }
+
+    fun computeScrollStrokeNorm(
+        direction: ScrollDirection,
+        distance: String?
+    ): List<Float> {
+        val tier = distance?.trim()?.lowercase().orEmpty()
+        return when (direction) {
+            ScrollDirection.DOWN -> when (tier) {
+                "short" -> listOf(500f, 640f, 500f, 360f)
+                "long", "page", "full" -> listOf(500f, 845f, 500f, 135f)
+                else -> listOf(500f, 760f, 500f, 220f)
+            }
+            ScrollDirection.UP -> when (tier) {
+                "short" -> listOf(500f, 360f, 500f, 640f)
+                "long", "page", "full" -> listOf(500f, 155f, 500f, 865f)
+                else -> listOf(500f, 240f, 500f, 780f)
+            }
+            ScrollDirection.LEFT -> when (tier) {
+                "short" -> listOf(720f, 500f, 320f, 500f)
+                "long", "page", "full" -> listOf(880f, 500f, 120f, 500f)
+                else -> listOf(820f, 500f, 180f, 500f)
+            }
+            ScrollDirection.RIGHT -> when (tier) {
+                "short" -> listOf(280f, 500f, 680f, 500f)
+                "long", "page", "full" -> listOf(120f, 500f, 880f, 500f)
+                else -> listOf(180f, 500f, 820f, 500f)
+            }
+        }
     }
 
     fun parseSkydiveAnnotationArgs(
@@ -76,9 +194,9 @@ object SkydiveEngineHelper {
         val yNorm = args["y"]?.toFloatOrNull()?.coerceIn(0f, 1000f) ?: return null
         val kind = SkydiveAnnotationKind.fromRaw(kindRaw)
         val durationMs = (args["durationMs"]?.toLongOrNull() ?: when (kind) {
-            SkydiveAnnotationKind.TAP_RIPPLE -> 1_600L
-            SkydiveAnnotationKind.TEACH_CALLOUT -> 9_000L
-            else -> 6_000L
+            SkydiveAnnotationKind.TAP_RIPPLE -> 1_400L
+            SkydiveAnnotationKind.TEACH_CALLOUT -> 8_500L
+            else -> 5_500L
         }).coerceIn(800L, 20_000L)
 
         val accentHex = when (args["color"]?.trim()?.lowercase()) {
@@ -174,6 +292,7 @@ class SkydiveFrameStreamPolicy {
 /**
  * Safety guard preventing autonomous Skydive taps/typing on destructive, financial,
  * credential, or outbound commit targets without human approval.
+ * Does NOT block ordinary product browsing, sorting, opening listings, or note editing.
  */
 object SkydiveSafetyGuard {
 
@@ -188,7 +307,7 @@ object SkydiveSafetyGuard {
     )
 
     private val outboundKeywords = listOf(
-        "send email", "send message", "place call", "call ", "post publicly", "publish",
+        "send email", "send message", "place call", "post publicly", "publish",
         "submit form", "confirm & send"
     )
 
@@ -200,6 +319,7 @@ object SkydiveSafetyGuard {
         if (action.action in setOf(
                 SkydiveActionType.WAIT,
                 SkydiveActionType.SCROLL,
+                SkydiveActionType.SCROLL_TO_TEXT,
                 SkydiveActionType.SWIPE,
                 SkydiveActionType.PRESS_BACK,
                 SkydiveActionType.PRESS_HOME,

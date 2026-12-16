@@ -253,5 +253,44 @@ class GeminiLiveProtocolTest {
         assertEquals("310", req.calls[0].arguments["y"])
         assertEquals("Tap Search", req.calls[0].commandArgument)
         assertEquals("Menu", req.calls[1].commandArgument)
+
+        // Verify new Skydive & Sleep tools and blocking behavior on skydive_act_on_screen
+        assertTrue(standardFrame.contains(GeminiLiveProtocol.TOOL_PUT_NOVA_TO_SLEEP))
+        assertFalse(standardFrame.contains(GeminiLiveProtocol.TOOL_SKYDIVE_INSPECT))
+        assertTrue(skydiveFrame.contains(GeminiLiveProtocol.TOOL_SKYDIVE_INSPECT))
+        assertTrue(skydiveFrame.contains(GeminiLiveProtocol.TOOL_PUT_NOVA_TO_SLEEP))
+        assertTrue(skydiveFrame.contains("UPDATE_NOTE"))
+        assertTrue(skydiveFrame.contains("SCROLL_TO_TEXT"))
+        val actDecl = skydiveFrame
+            .substringAfter("\"name\":\"${GeminiLiveProtocol.TOOL_SKYDIVE_ACT}\"")
+            .substringBefore("\"name\":\"${GeminiLiveProtocol.TOOL_SKYDIVE_ANNOTATE}\"")
+        assertFalse(actDecl.contains("NON_BLOCKING"))
+
+        // Verify steps JSON array inside tool call arguments stays intact as valid JSON
+        val batchEvents = GeminiLiveProtocol.parseServerMessage(
+            """
+            {
+              "toolCall": {
+                "functionCalls": [
+                  {
+                    "id": "sky-batch-1",
+                    "name": "skydive_act_on_screen",
+                    "args": {
+                      "action": "TAP",
+                      "steps": [
+                        { "action": "TAP", "elementId": 7 },
+                        { "action": "TYPE_TEXT", "text": "Mom is coming back" }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+            """.trimIndent()
+        )
+        val batchReq = batchEvents.filterIsInstance<LiveServerEvent.ToolCallRequest>().first()
+        val stepsArg = batchReq.calls[0].arguments["steps"].orEmpty()
+        assertTrue(stepsArg.startsWith("["))
+        assertTrue(stepsArg.contains("Mom is coming back"))
     }
 }
