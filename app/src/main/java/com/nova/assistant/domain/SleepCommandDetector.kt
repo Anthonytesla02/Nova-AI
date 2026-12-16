@@ -39,7 +39,7 @@ object SleepCommandDetector {
 
     private val sleepIntentRegexes = listOf(
         Regex("""^(?:hey\s+|ok(?:ay)?\s+|please\s+)?nova[\s,]+(?:please\s+)?(?:go\s+to\s+sleep|sleep(?:\s+now|\s+mode)?|stop\s+listening|stand\s*by|good\s*night|deactivate)$"""),
-        Regex("""^(?:please\s+)?(?:go\s+to\s+sleep|sleep(?:\s+now)?|stop\s+listening|stand\s*by|good\s*night|deactivate)[\s,]+nova$"""),
+        Regex("""^(?:hey\s+|ok(?:ay)?\s+|please\s+)?(?:go\s+to\s+sleep|sleep(?:\s+now)?|stop\s+listening|stand\s*by|good\s*night|deactivate)[\s,]+nova$"""),
         Regex("""^(?:hey\s+|ok(?:ay)?\s+)?nova[\s,]+you\s+can\s+(?:go\s+to\s+sleep|sleep|stop\s+listening)(?:\s+now)?$"""),
         Regex("""^(?:put\s+yourself\s+to\s+sleep|go\s+into\s+sleep\s+mode|go\s+to\s+stand\s*by)(?:\s+nova)?$""")
     )
@@ -74,7 +74,7 @@ object SleepCommandDetector {
             return true
         }
 
-        // Handle short trailing/leading polite wrappers like "alright nova sleep now"
+        // Handle short trailing/leading polite wrappers like "alright nova sleep now" or "hey sleep nova"
         val strippedLead = clean
             .removePrefix("alright ")
             .removePrefix("all right ")
@@ -82,6 +82,7 @@ object SleepCommandDetector {
             .removePrefix("thank you ")
             .removePrefix("okay ")
             .removePrefix("ok ")
+            .removePrefix("hey ")
             .removePrefix("please ")
             .removeSuffix(" please")
             .removeSuffix(" now")

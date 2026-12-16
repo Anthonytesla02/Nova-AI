@@ -462,13 +462,15 @@ private fun SkydiveCursorLayer(
             )
 
             // Drag path trail during scrolling or swiping
+            val dragStartX = cursor.dragStartXNorm
+            val dragStartY = cursor.dragStartYNorm
             if (cursor.phase == SkydiveCursorPhase.DRAGGING &&
-                cursor.dragStartXNorm != null &&
-                cursor.dragStartYNorm != null
+                dragStartX != null &&
+                dragStartY != null
             ) {
                 val (dsx, dsy) = SkydiveEngineHelper.normalizedToPixels(
-                    xNorm = cursor.dragStartXNorm,
-                    yNorm = cursor.dragStartYNorm,
+                    xNorm = dragStartX,
+                    yNorm = dragStartY,
                     screenWidthPx = w,
                     screenHeightPx = h,
                     edgePaddingPx = 4f
@@ -535,9 +537,11 @@ private fun SkydiveCursorLayer(
                 close()
             }
 
-            // Subtle drop shadow
+            // Subtle drop shadow (resolve dp->px in DrawScope before entering DrawTransform receiver)
+            val shadowDx = 2.dp.toPx()
+            val shadowDy = 2.5.dp.toPx()
             withTransform({
-                translate(left = 2.dp.toPx(), top = 2.5.dp.toPx())
+                translate(left = shadowDx, top = shadowDy)
             }) {
                 drawPath(
                     path = pointerPath,

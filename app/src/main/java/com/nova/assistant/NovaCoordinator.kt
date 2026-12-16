@@ -1131,8 +1131,8 @@ class NovaCoordinator(
                 _skydiveCursor.value = _skydiveCursor.value.copy(
                     visible = true,
                     phase = SkydiveCursorPhase.IDLE,
-                    actionLabel = "Ready",
-                    pulseId = System.nanoTime()
+                    label = "Ready",
+                    actionToken = System.nanoTime()
                 )
             }
         }
@@ -1248,7 +1248,7 @@ class NovaCoordinator(
         )
     }
 
-    private suspend fun inspectSkydiveScreenForTool(reason: String): SkydiveActionOutcome {
+    private suspend fun inspectSkydiveScreenForTool(reason: String?): SkydiveActionOutcome {
         val accessibility = NovaAccessibilityService.instance
             ?: return SkydiveActionOutcome(
                 toolResponseText = "Nova Accessibility Service isn't enabled yet. Ask the user to enable Nova UI Automation in Setup -> Accessibility Service.",
@@ -1264,7 +1264,7 @@ class NovaCoordinator(
         if (!_skydiveStatus.value.isPausedByUser) {
             _skydiveStatus.value = _skydiveStatus.value.copy(
                 activePackageShort = shortPkg,
-                caption = reason.takeIf { it.isNotBlank() }?.take(44) ?: "Inspecting screen elements"
+                caption = reason?.takeIf { it.isNotBlank() }?.take(44) ?: "Inspecting screen elements"
             )
         }
         val toolMsg = buildString {
@@ -1651,8 +1651,8 @@ class NovaCoordinator(
             xNorm = clampedX,
             yNorm = clampedY,
             phase = SkydiveCursorPhase.MOVING,
-            actionLabel = label?.take(34),
-            pulseId = System.nanoTime()
+            label = label?.take(34),
+            actionToken = System.nanoTime()
         )
         if (glideDelayMs > 0L) {
             delay(glideDelayMs)
@@ -1663,8 +1663,8 @@ class NovaCoordinator(
             xNorm = clampedX,
             yNorm = clampedY,
             phase = actionPhase,
-            actionLabel = label?.take(34),
-            pulseId = System.nanoTime()
+            label = label?.take(34),
+            actionToken = System.nanoTime()
         )
     }
 
@@ -1681,8 +1681,8 @@ class NovaCoordinator(
             xNorm = startXNorm.coerceIn(0f, 1000f),
             yNorm = startYNorm.coerceIn(0f, 1000f),
             phase = SkydiveCursorPhase.MOVING,
-            actionLabel = label?.take(34),
-            pulseId = System.nanoTime()
+            label = label?.take(34),
+            actionToken = System.nanoTime()
         )
         delay(110L)
         _skydiveCursor.value = SkydiveCursorState(
@@ -1690,10 +1690,10 @@ class NovaCoordinator(
             xNorm = endXNorm.coerceIn(0f, 1000f),
             yNorm = endYNorm.coerceIn(0f, 1000f),
             phase = SkydiveCursorPhase.DRAGGING,
-            actionLabel = label?.take(34),
+            label = label?.take(34),
             dragStartXNorm = startXNorm.coerceIn(0f, 1000f),
             dragStartYNorm = startYNorm.coerceIn(0f, 1000f),
-            pulseId = System.nanoTime()
+            actionToken = System.nanoTime()
         )
     }
 
@@ -1703,8 +1703,8 @@ class NovaCoordinator(
         _skydiveCursor.value = cur.copy(
             visible = true,
             phase = phase,
-            actionLabel = label?.take(34),
-            pulseId = System.nanoTime()
+            label = label?.take(34),
+            actionToken = System.nanoTime()
         )
     }
 
@@ -1720,7 +1720,7 @@ class NovaCoordinator(
         _skydiveCursor.value = cur.copy(
             visible = true,
             phase = SkydiveCursorPhase.IDLE,
-            actionLabel = null,
+            label = null,
             dragStartXNorm = null,
             dragStartYNorm = null
         )
@@ -1870,8 +1870,8 @@ class NovaCoordinator(
                     xNorm = 500f,
                     yNorm = 520f,
                     phase = if (s.skydiveCursorEnabled) SkydiveCursorPhase.IDLE else SkydiveCursorPhase.HIDDEN,
-                    actionLabel = if (s.skydiveCursorEnabled) "Ready" else null,
-                    pulseId = System.nanoTime()
+                    label = if (s.skydiveCursorEnabled) "Ready" else null,
+                    actionToken = System.nanoTime()
                 )
             } else {
                 resetSkydiveUiState()
