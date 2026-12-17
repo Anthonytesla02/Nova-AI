@@ -233,29 +233,43 @@ class WakeWordSystemTest {
         )
         val n = WakeWordAudioProcessor.FRAME_SAMPLES
 
-        // Push 4 gated onset frames into a 3-frame ring buffer; oldest (0.1f) should be overwritten
+        // Push 4 quiet onset frames into a 3-frame ring buffer while gate is closed; oldest (0.1f) is overwritten
+        var ts = 1_000L
         for (marker in listOf(0.1f, 0.2f, 0.3f, 0.4f)) {
-            val frame = FloatArray(n) { marker }
-            processor.recordPreRollFrame(frame, n)
+            assertFalse(processor.shouldProcessFrame(0.001f, nowMs = ts))
+            processor.recordPreRollFrame(FloatArray(n) { marker }, n)
+            ts += 100L
         }
 
+        // Before speech opens the gate, nothing should flush
+        var beforeGateCount = 0
+        assertEquals(0, processor.consumePreRollFrames { _, _ -> beforeGateCount++ })
+        assertEquals(0, beforeGateCount)
+
+        // Speech crosses the energy gate -> pending pre-roll flushes in chronological order [0.2f, 0.3f, 0.4f]
+        assertTrue(processor.shouldProcessFrame(0.25f, nowMs = ts))
         val flushedMarkers = mutableListOf<Float>()
-        processor.consumePreRollFrames { samples, count ->
+        val flushedCount = processor.consumePreRollFrames { samples, count ->
             assertEquals(n, count)
             flushedMarkers += samples[0]
         }
+        assertEquals(3, flushedCount)
         assertEquals(listOf(0.2f, 0.3f, 0.4f), flushedMarkers)
 
-        // Consuming again yields nothing until new quiet frames arrive
+        // Consuming again yields nothing until the gate closes and new quiet frames arrive
         var secondFlushCount = 0
-        processor.consumePreRollFrames { _, _ -> secondFlushCount++ }
+        assertEquals(0, processor.consumePreRollFrames { _, _ -> secondFlushCount++ })
         assertEquals(0, secondFlushCount)
 
         // Self-playback suppression clears any buffered pre-roll so TTS echo isn't replayed later
+        processor.resetAudioGate()
         processor.recordPreRollFrame(FloatArray(n) { 0.5f }, n)
         processor.setSelfPlaybackActive(true, tailSuppressionMs = 1_000L, nowMs = 5_000L)
+        assertFalse(processor.shouldProcessFrame(0.30f, nowMs = 5_100L))
+        processor.setSelfPlaybackActive(false, tailSuppressionMs = 0L, nowMs = 5_200L)
+        assertTrue(processor.shouldProcessFrame(0.30f, nowMs = 5_300L))
         var afterSelfPlaybackCount = 0
-        processor.consumePreRollFrames { _, _ -> afterSelfPlaybackCount++ }
+        assertEquals(0, processor.consumePreRollFrames { _, _ -> afterSelfPlaybackCount++ })
         assertEquals(0, afterSelfPlaybackCount)
     }
 }

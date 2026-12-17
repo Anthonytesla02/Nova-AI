@@ -51,7 +51,9 @@ class WakeWordAudioProcessor(
 
     fun setSelfPlaybackActive(active: Boolean, tailSuppressionMs: Long = 900L, nowMs: Long = System.currentTimeMillis()) {
         isSelfPlaybackActive = active
-        if (!active && tailSuppressionMs > 0L) {
+        if (active) {
+            clearPreRoll()
+        } else if (tailSuppressionMs > 0L) {
             val candidate = nowMs + tailSuppressionMs
             if (candidate > suppressUntilTimestampMs) {
                 suppressUntilTimestampMs = candidate
