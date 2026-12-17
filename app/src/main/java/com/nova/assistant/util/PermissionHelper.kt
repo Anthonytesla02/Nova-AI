@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import androidx.core.content.ContextCompat
@@ -22,7 +23,8 @@ object PermissionHelper {
             overlayGranted = isOverlayGranted(context),
             accessibilityEnabled = isAccessibilityServiceEnabled(context),
             notificationsGranted = isNotificationsGranted(context),
-            locationGranted = isLocationGranted(context)
+            locationGranted = isLocationGranted(context),
+            batteryOptimizationIgnored = isBatteryOptimizationIgnored(context)
         )
     }
 
@@ -95,6 +97,23 @@ object PermissionHelper {
 
     fun buildAccessibilitySettingsIntent(): Intent {
         return Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    fun isBatteryOptimizationIgnored(context: Context): Boolean {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        return pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+    }
+
+    fun buildRequestIgnoreBatteryOptimizationsIntent(context: Context): Intent {
+        return Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:${context.packageName}")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    fun buildBatteryOptimizationListIntent(): Intent {
+        return Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
 

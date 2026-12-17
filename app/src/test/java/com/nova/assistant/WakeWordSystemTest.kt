@@ -224,4 +224,38 @@ class WakeWordSystemTest {
         assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash(null, consecutiveFailures = 3))
         assertFalse(WakeWordBootRecoveryPolicy.didPreviousAttemptCrash("UNKNOWN", consecutiveFailures = 3))
     }
+
+    @Test
+    fun audioProcessorPreRollBufferPreservesChronologicalOnsetAndClearsOnSelfPlayback() {
+        val processor = WakeWordAudioProcessor(
+            sensitivity = WakeWordSensitivity.BALANCED,
+            cooldownMs = 3_000L
+        )
+        val n = WakeWordAudioProcessor.FRAME_SAMPLES
+
+        // Push 4 gated onset frames into a 3-frame ring buffer; oldest (0.1f) should be overwritten
+        for (marker in listOf(0.1f, 0.2f, 0.3f, 0.4f)) {
+            val frame = FloatArray(n) { marker }
+            processor.recordPreRollFrame(frame, n)
+        }
+
+        val flushedMarkers = mutableListOf<Float>()
+        processor.consumePreRollFrames { samples, count ->
+            assertEquals(n, count)
+            flushedMarkers += samples[0]
+        }
+        assertEquals(listOf(0.2f, 0.3f, 0.4f), flushedMarkers)
+
+        // Consuming again yields nothing until new quiet frames arrive
+        var secondFlushCount = 0
+        processor.consumePreRollFrames { _, _ -> secondFlushCount++ }
+        assertEquals(0, secondFlushCount)
+
+        // Self-playback suppression clears any buffered pre-roll so TTS echo isn't replayed later
+        processor.recordPreRollFrame(FloatArray(n) { 0.5f }, n)
+        processor.setSelfPlaybackActive(true, tailSuppressionMs = 1_000L, nowMs = 5_000L)
+        var afterSelfPlaybackCount = 0
+        processor.consumePreRollFrames { _, _ -> afterSelfPlaybackCount++ }
+        assertEquals(0, afterSelfPlaybackCount)
+    }
 }

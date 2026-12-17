@@ -29,6 +29,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -36,15 +37,20 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Dedicated battery-conscious Android Foreground Service (`foregroundServiceType="microphone"`)
  * for continuous offline wake-word standby ("Hey Nova") via `SherpaOnnxWakeWordEngine`.
  *
- * Includes self-healing across Doze / 10+ minute idle periods, `AudioRecordingCallback`
- * silence monitoring, screen-wake recovery, and strict synchronous `AudioRecord` release
- * before Gemini Live acquires the microphone.
+ * Engineered to survive hours of deep sleep & aggressive OEM killers:
+ * - Heartbeat watchdog detects stalled `AudioRecord.read()` calls or dead/flat-noise audio HALs
+ * - Listens to Doze exit (`ACTION_DEVICE_IDLE_MODE_CHANGED`), `ACTION_SCREEN_ON`, and `ACTION_USER_PRESENT`
+ * - Feeds 300ms pre-roll onset audio so the quiet "Hey" syllable is never clipped after long silence
+ * - Alternates between `VOICE_RECOGNITION` and `MIC` AudioSource if OEM Doze silences one source
+ * - Protects ONLY native ONNX model loading with `WakeWordBootGuard` so transient background kills
+ *   never permanently disable wake-word standby.
  */
 class WakeWordService : Service() {
 
@@ -76,19 +82,25 @@ class WakeWordService : Service() {
     private var audioRecord: AudioRecord? = null
     private var statusObserverJob: Job? = null
     private var recoveryJob: Job? = null
+    private var watchdogJob: Job? = null
     private var screenWakeReceiver: BroadcastReceiver? = null
     private var audioRecordingCallback: AudioManager.AudioRecordingCallback? = null
 
     private val shouldCapture = AtomicBoolean(false)
     private val intentionalStop = AtomicBoolean(false)
     private val isOsMicSilenced = AtomicBoolean(false)
-    private val latestConsecutiveExactZeroFrames = AtomicInteger(0)
+    private val latestConsecutiveFlatFrames = AtomicInteger(0)
+    private val lastAudioReadAtMs = AtomicLong(0L)
+    private val lastLiveAudioEnergyAtMs = AtomicLong(0L)
 
     @Volatile
     private var activeAudioSessionId: Int = AudioManager.AUDIO_SESSION_ID_GENERATE
 
     @Volatile
     private var recoveryAttemptCount: Int = 0
+
+    @Volatile
+    private var preferFallbackMicSource: Boolean = false
 
     @Volatile
     private var lastSilenceRefreshMs: Long = 0L
@@ -106,30 +118,17 @@ class WakeWordService : Service() {
         wakeWordManager = coordinator.wakeWordManager
         engine = wakeWordManager.wakeWordEngine
 
-        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        } else {
-            0
-        }
-
         val initialSnapshot = wakeWordManager.status.value.copy(serviceRunning = true)
-        runCatching {
-            ServiceCompat.startForeground(
-                this,
-                WakeWordNotificationManager.NOTIFICATION_ID,
-                notificationManager.buildNotification(initialSnapshot),
-                fgsType
-            )
-        }.onFailure { err ->
+        if (!promoteForeground(initialSnapshot)) {
             wakeWordManager.onServiceError(
-                "Android blocked starting the microphone service in the background: ${err.localizedMessage ?: "foreground launch required"}."
+                "Android blocked starting the microphone service in the background: open Nova once to re-arm."
             )
             stopSelf()
             return
         }
 
         registerRecordingCallback()
-        registerScreenWakeReceiver()
+        registerScreenAndDozeReceiver()
         wakeWordManager.onServiceBound(this)
         statusObserverJob = serviceScope.launch {
             wakeWordManager.status.collectLatest { snapshot ->
@@ -138,9 +137,13 @@ class WakeWordService : Service() {
                 }
             }
         }
+        startHeartbeatWatchdog()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Re-assert foreground promotion on every start command (including Android 14+ sleep handoff)
+        promoteForeground(wakeWordManager.status.value.copy(serviceRunning = true))
+
         when (intent?.action) {
             ACTION_STOP_STANDBY -> {
                 intentionalStop.set(true)
@@ -153,6 +156,7 @@ class WakeWordService : Service() {
                 return START_NOT_STICKY
             }
 
+            ACTION_PREPARE_STANDBY_PAUSED,
             ACTION_PAUSE_MIC -> {
                 intentionalStop.set(true)
                 recoveryJob?.cancel()
@@ -179,7 +183,7 @@ class WakeWordService : Service() {
                     if (!persisted.enabled || !PermissionHelper.isMicrophoneGranted(this@WakeWordService)) {
                         stopStandbyInternal(clearStateToDisabled = true)
                     } else {
-                        startOrResumeCapture(forceReopen = false)
+                        startOrResumeCapture(forceReopen = true)
                     }
                 }
             }
@@ -196,12 +200,14 @@ class WakeWordService : Service() {
 
     override fun onDestroy() {
         intentionalStop.set(true)
+        watchdogJob?.cancel()
+        watchdogJob = null
         recoveryJob?.cancel()
         recoveryJob = null
         statusObserverJob?.cancel()
         statusObserverJob = null
         unregisterRecordingCallback()
-        unregisterScreenWakeReceiver()
+        unregisterScreenAndDozeReceiver()
         pauseCaptureInternal(markIntentional = true)
         releaseCaptureWakeLock()
         synchronized(engineLock) {
@@ -216,6 +222,23 @@ class WakeWordService : Service() {
         super.onDestroy()
     }
 
+    private fun promoteForeground(snapshot: WakeWordStatusSnapshot): Boolean {
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } else {
+            0
+        }
+        return runCatching {
+            ServiceCompat.startForeground(
+                this,
+                WakeWordNotificationManager.NOTIFICATION_ID,
+                notificationManager.buildNotification(snapshot),
+                fgsType
+            )
+            true
+        }.getOrElse { false }
+    }
+
     fun isActivelyCapturing(): Boolean {
         val rec = synchronized(recordLock) { audioRecord }
         return shouldCapture.get() &&
@@ -224,15 +247,26 @@ class WakeWordService : Service() {
     }
 
     fun isAudioStreamStaleOrSilenced(): Boolean {
-        return isOsMicSilenced.get() || latestConsecutiveExactZeroFrames.get() >= 50
+        val lastRead = lastAudioReadAtMs.get()
+        val readStalled = shouldCapture.get() &&
+            lastRead > 0L &&
+            (System.currentTimeMillis() - lastRead) > STALL_TIMEOUT_MS
+        return readStalled || isOsMicSilenced.get() || latestConsecutiveFlatFrames.get() >= 50
+    }
+
+    fun needsPostSleepRefresh(): Boolean {
+        val lastEnergy = lastLiveAudioEnergyAtMs.get()
+        return isAudioStreamStaleOrSilenced() ||
+            (lastEnergy > 0L && System.currentTimeMillis() - lastEnergy > POST_SLEEP_IDLE_MS)
     }
 
     fun refreshCaptureInForeground() {
         intentionalStop.set(false)
         recoveryJob?.cancel()
         recoveryAttemptCount = 0
+        preferFallbackMicSource = false
         isOsMicSilenced.set(false)
-        latestConsecutiveExactZeroFrames.set(0)
+        latestConsecutiveFlatFrames.set(0)
         startOrResumeCapture(forceReopen = true)
     }
 
@@ -261,7 +295,6 @@ class WakeWordService : Service() {
                     return@withLock
                 }
 
-                WakeWordBootGuard.markAttemptStarted(this@WakeWordService)
                 activeSettings = latestSettings
                 wakeWordManager.audioProcessor.updateSettings(
                     sensitivity = latestSettings.sensitivity,
@@ -273,17 +306,17 @@ class WakeWordService : Service() {
                 if (intentionalStop.get()) return@withLock
 
                 val needsInit = synchronized(engineLock) { !engine.isInitialized() }
-                val initResult = if (needsInit) {
-                    engine.initialize(latestSettings)
-                } else {
-                    Result.success(Unit)
-                }
-
-                if (initResult.isFailure) {
-                    val msg = initResult.exceptionOrNull()?.localizedMessage
-                        ?: "Failed to initialize offline wake-word engine."
-                    wakeWordManager.onServiceError(msg)
-                    return@withLock
+                if (needsInit) {
+                    // Only native ONNX model initialization uses BootGuard crash-loop protection
+                    WakeWordBootGuard.markAttemptStarted(this@WakeWordService)
+                    val initResult = engine.initialize(latestSettings)
+                    if (initResult.isFailure) {
+                        val msg = initResult.exceptionOrNull()?.localizedMessage
+                            ?: "Failed to initialize offline wake-word engine."
+                        wakeWordManager.onServiceError(msg)
+                        return@withLock
+                    }
+                    WakeWordBootGuard.markHealthy(this@WakeWordService)
                 }
 
                 startCaptureThread(latestSettings)
@@ -314,10 +347,9 @@ class WakeWordService : Service() {
                     wakeWordManager.onServiceError(msg)
                     return@withLock
                 }
+                WakeWordBootGuard.markHealthy(this@WakeWordService)
                 if (wakeWordManager.shouldStandbyBeActive()) {
                     startCaptureThread(newSettings)
-                } else {
-                    WakeWordBootGuard.markCleared(this@WakeWordService)
                 }
             }
         }
@@ -358,6 +390,7 @@ class WakeWordService : Service() {
         activeAudioSessionId = AudioManager.AUDIO_SESSION_ID_GENERATE
         captureThread = null
         captureLatch = null
+        lastAudioReadAtMs.set(0L)
         releaseCaptureWakeLock()
         if (::wakeWordManager.isInitialized) {
             wakeWordManager.markMicHardwareReleased(true)
@@ -373,11 +406,38 @@ class WakeWordService : Service() {
         stopSelf()
     }
 
+    private fun startHeartbeatWatchdog() {
+        watchdogJob?.cancel()
+        watchdogJob = serviceScope.launch {
+            while (isActive) {
+                delay(WATCHDOG_INTERVAL_MS)
+                if (intentionalStop.get() || !::wakeWordManager.isInitialized) continue
+                if (!wakeWordManager.shouldStandbyBeActive()) continue
+
+                val activelyCapturing = isActivelyCapturing()
+                val staleOrSilenced = isAudioStreamStaleOrSilenced()
+
+                if (!activelyCapturing) {
+                    if (recoveryJob?.isActive != true) {
+                        startOrResumeCapture(forceReopen = true)
+                    }
+                } else if (staleOrSilenced && !isOsMicSilenced.get()) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastSilenceRefreshMs >= 20_000L) {
+                        lastSilenceRefreshMs = now
+                        preferFallbackMicSource = !preferFallbackMicSource
+                        startOrResumeCapture(forceReopen = true)
+                    }
+                }
+            }
+        }
+    }
+
     private fun requestCaptureRefresh(reason: String) {
         if (intentionalStop.get() || !wakeWordManager.shouldStandbyBeActive()) return
         recoveryJob?.cancel()
         recoveryJob = serviceScope.launch {
-            delay(350L)
+            delay(320L)
             if (!intentionalStop.get() && wakeWordManager.shouldStandbyBeActive()) {
                 startOrResumeCapture(forceReopen = true)
             }
@@ -393,26 +453,28 @@ class WakeWordService : Service() {
         }
 
         val attempt = ++recoveryAttemptCount
+        // Alternate audio source on even attempts in case OEM Doze silenced VOICE_RECOGNITION
+        preferFallbackMicSource = (attempt % 2 == 0)
+
         val delayMs = when (attempt) {
-            1 -> 1_500L
-            2 -> 4_000L
-            3 -> 10_000L
-            4 -> 30_000L
-            else -> 60_000L
+            1 -> 1_200L
+            2 -> 3_000L
+            3 -> 7_500L
+            4 -> 15_000L
+            else -> 30_000L
         }
 
+        // Keep state in STARTING (not sticky ERROR) so background self-healing keeps retrying seamlessly
         if (isOsMicSilenced.get()) {
             wakeWordManager.onStreamTemporarilyInterrupted(
-                message = "Microphone is in use by another app — standby will resume automatically.",
+                message = "Microphone paused while another app uses it — resuming automatically.",
                 isSilencedByOtherApp = true
             )
-        } else if (attempt <= 2) {
+        } else {
             wakeWordManager.onStreamTemporarilyInterrupted(
-                message = "Refreshing wake-word microphone...",
+                message = "Refreshing \"${activeSettings.wakePhrase}\" listener ($reason)...",
                 isSilencedByOtherApp = false
             )
-        } else {
-            wakeWordManager.onServiceError("$reason — retrying automatically.")
         }
 
         recoveryJob?.cancel()
@@ -445,7 +507,7 @@ class WakeWordService : Service() {
                         )
                     }
                 } else if (wasSilenced && !silenced) {
-                    latestConsecutiveExactZeroFrames.set(0)
+                    latestConsecutiveFlatFrames.set(0)
                     recoveryAttemptCount = 0
                     requestCaptureRefresh("system_unsilenced")
                 }
@@ -465,15 +527,24 @@ class WakeWordService : Service() {
         audioRecordingCallback = null
     }
 
-    private fun registerScreenWakeReceiver() {
+    private fun registerScreenAndDozeReceiver() {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 val action = intent?.action ?: return
-                if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
-                    if (!intentionalStop.get() && ::wakeWordManager.isInitialized && wakeWordManager.shouldStandbyBeActive()) {
-                        if (!isActivelyCapturing() || isAudioStreamStaleOrSilenced()) {
-                            refreshCaptureInForeground()
+                val isWakeEvent = action == Intent.ACTION_SCREEN_ON ||
+                    action == Intent.ACTION_USER_PRESENT ||
+                    (action == PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED && powerManager?.isDeviceIdleMode == false)
+
+                if (isWakeEvent && !intentionalStop.get() && ::wakeWordManager.isInitialized && wakeWordManager.shouldStandbyBeActive()) {
+                    if (!isActivelyCapturing() || needsPostSleepRefresh()) {
+                        refreshCaptureInForeground()
+                    } else {
+                        // Even if AudioRecord is running, reset Zipformer stream cleanly on phone wake
+                        // so hours of ambient drift cannot degrade first-try "Hey Nova" accuracy.
+                        synchronized(engineLock) {
+                            engine.resetStream()
                         }
+                        wakeWordManager.audioProcessor.resetAudioGate()
                     }
                 }
             }
@@ -481,6 +552,7 @@ class WakeWordService : Service() {
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
         }
         runCatching {
             ContextCompat.registerReceiver(
@@ -493,7 +565,7 @@ class WakeWordService : Service() {
         }
     }
 
-    private fun unregisterScreenWakeReceiver() {
+    private fun unregisterScreenAndDozeReceiver() {
         screenWakeReceiver?.let { receiver ->
             runCatching { unregisterReceiver(receiver) }
         }
@@ -527,10 +599,38 @@ class WakeWordService : Service() {
     }
 
     @SuppressLint("MissingPermission")
+    private fun createStandbyAudioRecord(minBufBytes: Int): AudioRecord? {
+        val sources = if (preferFallbackMicSource) {
+            listOf(MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_RECOGNITION)
+        } else {
+            listOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)
+        }
+        for (src in sources) {
+            val candidate = runCatching {
+                AudioRecord(
+                    src,
+                    WakeWordAudioProcessor.SAMPLE_RATE_HZ,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBufBytes
+                )
+            }.getOrNull() ?: continue
+            if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                return candidate
+            }
+            runCatching { candidate.release() }
+        }
+        return null
+    }
+
+    @SuppressLint("MissingPermission")
     private fun startCaptureThread(settings: WakeWordSettings) {
         if (shouldCapture.get()) return
         shouldCapture.set(true)
-        latestConsecutiveExactZeroFrames.set(0)
+        latestConsecutiveFlatFrames.set(0)
+        val nowStart = System.currentTimeMillis()
+        lastAudioReadAtMs.set(nowStart)
+        lastLiveAudioEnergyAtMs.set(nowStart)
         val doneLatch = CountDownLatch(1)
         captureLatch = doneLatch
 
@@ -547,15 +647,8 @@ class WakeWordService : Service() {
                     AudioFormat.ENCODING_PCM_16BIT
                 ).coerceAtLeast(frameBytes * 3)
 
-                val createdRecord = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    WakeWordAudioProcessor.SAMPLE_RATE_HZ,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBufBytes
-                )
-                if (createdRecord.state != AudioRecord.STATE_INITIALIZED) {
-                    createdRecord.release()
+                val createdRecord = createStandbyAudioRecord(minBufBytes)
+                if (createdRecord == null) {
                     shouldCapture.set(false)
                     wakeWordManager.markMicHardwareReleased(true)
                     recoveryReason = "Standby microphone busy (used by another app)"
@@ -584,24 +677,28 @@ class WakeWordService : Service() {
                 val loopStartedAtMs = System.currentTimeMillis()
                 var healthyConfirmed = false
                 var consecutiveZeroReads = 0
-                var consecutiveExactZeroFrames = 0
+                var consecutiveFlatFrames = 0
 
                 while (shouldCapture.get()) {
                     val read = createdRecord.read(pcmShortBuffer, 0, frameSamples, AudioRecord.READ_BLOCKING)
+                    val nowMs = System.currentTimeMillis()
+                    lastAudioReadAtMs.set(nowMs)
                     if (!shouldCapture.get()) break
 
                     if (read > 0) {
                         consecutiveZeroReads = 0
-                        val nowMs = System.currentTimeMillis()
-                        if (!healthyConfirmed && nowMs - loopStartedAtMs >= 2_500L) {
+                        if (!healthyConfirmed && nowMs - loopStartedAtMs >= 2_000L) {
                             healthyConfirmed = true
                             WakeWordBootGuard.markHealthy(this@WakeWordService)
                         }
 
                         val rms = processor.normalizePcm16(pcmShortBuffer, read, normalizedFloatBuffer)
-                        if (rms > 0f) {
-                            consecutiveExactZeroFrames = 0
-                            latestConsecutiveExactZeroFrames.set(0)
+                        // Real microphones always have >0.00005 ambient thermal noise; exact 0 or ultra-flat
+                        // 1-LSB digital dither sustained for 15s indicates OEM Doze silenced the Audio HAL.
+                        if (rms > FLAT_SILENCE_RMS_THRESHOLD) {
+                            consecutiveFlatFrames = 0
+                            latestConsecutiveFlatFrames.set(0)
+                            lastLiveAudioEnergyAtMs.set(nowMs)
                             if (recoveryAttemptCount > 0 || isOsMicSilenced.get()) {
                                 recoveryAttemptCount = 0
                                 isOsMicSilenced.set(false)
@@ -610,21 +707,22 @@ class WakeWordService : Service() {
                                 }
                             }
                         } else {
-                            consecutiveExactZeroFrames++
-                            latestConsecutiveExactZeroFrames.set(consecutiveExactZeroFrames)
+                            consecutiveFlatFrames++
+                            latestConsecutiveFlatFrames.set(consecutiveFlatFrames)
                             val isHardwareMuted = audioManager?.isMicrophoneMute == true
-                            if (consecutiveExactZeroFrames >= 150 &&
+                            if (consecutiveFlatFrames >= 140 &&
                                 !isHardwareMuted &&
                                 !isOsMicSilenced.get() &&
-                                nowMs - lastSilenceRefreshMs >= 30_000L
+                                nowMs - lastSilenceRefreshMs >= 25_000L
                             ) {
                                 lastSilenceRefreshMs = nowMs
-                                recoveryReason = "Audio stream became silent after idle"
+                                recoveryReason = "Audio HAL went silent after idle"
                                 break
                             }
                         }
 
                         if (!processor.shouldProcessFrame(rms, nowMs)) {
+                            processor.recordPreRollFrame(normalizedFloatBuffer, read)
                             if (processor.consumeSleepStreamReset()) {
                                 synchronized(engineLock) {
                                     engine.resetStream()
@@ -633,17 +731,27 @@ class WakeWordService : Service() {
                             continue
                         }
 
-                        val slice = if (read == frameSamples) {
-                            normalizedFloatBuffer
-                        } else {
-                            normalizedFloatBuffer.copyOf(read)
+                        var detected: String? = null
+                        synchronized(engineLock) {
+                            // Flush 300ms pre-roll onset audio right before triggering frame so "Hey" isn't clipped
+                            processor.consumePreRollFrames { preBuf, preLen ->
+                                if (detected == null) {
+                                    val preSlice = if (preLen == preBuf.size) preBuf else preBuf.copyOf(preLen)
+                                    detected = engine.processPcmFrame(preSlice, WakeWordAudioProcessor.SAMPLE_RATE_HZ)
+                                }
+                            }
+                            if (detected == null) {
+                                val slice = if (read == frameSamples) {
+                                    normalizedFloatBuffer
+                                } else {
+                                    normalizedFloatBuffer.copyOf(read)
+                                }
+                                detected = engine.processPcmFrame(slice, WakeWordAudioProcessor.SAMPLE_RATE_HZ)
+                            }
                         }
 
-                        val detected = synchronized(engineLock) {
-                            engine.processPcmFrame(slice, WakeWordAudioProcessor.SAMPLE_RATE_HZ)
-                        }
-
-                        if (detected != null && processor.shouldAcceptDetection(detected, nowMs)) {
+                        val hitPhrase = detected
+                        if (hitPhrase != null && processor.shouldAcceptDetection(hitPhrase, nowMs)) {
                             WakeWordBootGuard.markHealthy(this@WakeWordService)
                             intentionalStop.set(true)
                             recoveryAttemptCount = 0
@@ -663,7 +771,7 @@ class WakeWordService : Service() {
                             releaseCaptureWakeLock()
                             wakeWordManager.markMicHardwareReleased(true)
                             wakeWordManager.onWakePhraseDetected(
-                                detectedPhrase = detected,
+                                detectedPhrase = hitPhrase,
                                 detectedAtMs = nowMs
                             )
                             break
@@ -717,7 +825,13 @@ class WakeWordService : Service() {
         const val ACTION_START_STANDBY = "com.nova.assistant.wakeword.START"
         const val ACTION_STOP_STANDBY = "com.nova.assistant.wakeword.STOP"
         const val ACTION_PAUSE_MIC = "com.nova.assistant.wakeword.PAUSE_MIC"
+        const val ACTION_PREPARE_STANDBY_PAUSED = "com.nova.assistant.wakeword.PREPARE_PAUSED"
         const val ACTION_RESUME_STANDBY = "com.nova.assistant.wakeword.RESUME"
+
+        private const val WATCHDOG_INTERVAL_MS = 15_000L
+        private const val STALL_TIMEOUT_MS = 12_000L
+        private const val POST_SLEEP_IDLE_MS = 45_000L
+        private const val FLAT_SILENCE_RMS_THRESHOLD = 0.00005f
 
         private val activeInstance = AtomicReference<WakeWordService?>(null)
 
@@ -727,6 +841,22 @@ class WakeWordService : Service() {
             val intent = Intent(context, WakeWordService::class.java).apply {
                 action = ACTION_START_STANDBY
             }
+            startForegroundServiceCompat(context, intent)
+        }
+
+        /**
+         * Promotes `WakeWordService` to foreground while `LiveVoiceForegroundService` is still active
+         * (with mic paused so there is zero `AudioRecord` contention), allowing safe Sleep Mode handoff
+         * even when Nova is in the background over another app on Android 14/15.
+         */
+        fun prepareStandbyPaused(context: Context): Result<Unit> = runCatching {
+            val intent = Intent(context, WakeWordService::class.java).apply {
+                action = ACTION_PREPARE_STANDBY_PAUSED
+            }
+            startForegroundServiceCompat(context, intent)
+        }
+
+        private fun startForegroundServiceCompat(context: Context, intent: Intent) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 try {
                     context.startForegroundService(intent)

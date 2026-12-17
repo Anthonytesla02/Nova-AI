@@ -8,6 +8,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.PlaybackParams
@@ -25,13 +26,16 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
 /**
  * Full-duplex low-latency PCM audio engine for Gemini Live API:
  * - Captures 16 kHz Mono PCM16LE from AudioRecord with AcousticEchoCanceler & NoiseSuppressor.
  * - Plays back 24 kHz Mono PCM16LE via streaming AudioTrack with instant barge-in queue flush.
- * - Manages Android AudioFocus and routes cleanly across Bluetooth headsets, wired headsets, earpiece, or speakerphone.
+ * - Survives app switches (e.g. opening WhatsApp / Chrome from Skydive) by gracefully ducking
+ *   on transient audio focus changes and auto-reopening AudioRecord if Android briefly interrupts
+ *   or silences the microphone during foreground->background transitions.
  */
 class AndroidLiveAudioEngine(private val context: Context) {
 
@@ -48,6 +52,7 @@ class AndroidLiveAudioEngine(private val context: Context) {
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
     private var audioTrack: AudioTrack? = null
+    private var recordingCallback: AudioManager.AudioRecordingCallback? = null
 
     private var captureJob: Job? = null
     private var playbackJob: Job? = null
@@ -61,6 +66,15 @@ class AndroidLiveAudioEngine(private val context: Context) {
 
     @Volatile
     private var isMicSendingPaused: Boolean = false
+
+    @Volatile
+    private var isTransientFocusLost: Boolean = false
+
+    @Volatile
+    private var activeRecordSessionId: Int = AudioManager.AUDIO_SESSION_ID_GENERATE
+
+    private val isOsMicSilenced = AtomicBoolean(false)
+    private val pendingReopenRecord = AtomicBoolean(false)
 
     @Volatile
     private var currentOutputMode: LiveAudioOutputMode = LiveAudioOutputMode.AUTO_SPEAKER
@@ -91,6 +105,9 @@ class AndroidLiveAudioEngine(private val context: Context) {
         currentOutputMode = outputMode
         currentPlaybackSpeed = playbackSpeed.coerceIn(0.85f, 1.35f)
         isMicSendingPaused = false
+        isTransientFocusLost = false
+        isOsMicSilenced.set(false)
+        pendingReopenRecord.set(false)
         playbackQueue = Channel(capacity = 128)
 
         configureAudioFocusAndRouting(outputMode)
@@ -137,55 +154,76 @@ class AndroidLiveAudioEngine(private val context: Context) {
         audioTrack = track
 
         // 2. Setup 16kHz PCM16 Mono Input Recorder (VOICE_COMMUNICATION enables HAL AEC against playback)
-        val frameBytes = 1920 // 60ms @ 16kHz * 2 bytes (lower Base64/WebSocket wakeups without hurting VAD latency)
-        val inMinBuf = AudioRecord.getMinBufferSize(
-            GeminiLiveProtocol.INPUT_SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(frameBytes * 3)
+        val frameBytes = 1920 // 60ms @ 16kHz * 2 bytes
+        val initialRecord = openAndStartAudioRecord(
+            frameBytes = frameBytes,
+            preferVoiceComm = true
+        ) ?: throw IllegalStateException("Microphone AudioRecord failed to initialize on this device.")
 
-        val record = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            GeminiLiveProtocol.INPUT_SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            inMinBuf
-        )
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
-            throw IllegalStateException("Microphone AudioRecord failed to initialize on this device.")
-        }
-
-        if (AcousticEchoCanceler.isAvailable()) {
-            echoCanceler = runCatching {
-                AcousticEchoCanceler.create(record.audioSessionId)?.apply { enabled = true }
-            }.getOrNull()
-        }
-        if (NoiseSuppressor.isAvailable()) {
-            noiseSuppressor = runCatching {
-                NoiseSuppressor.create(record.audioSessionId)?.apply { enabled = true }
-            }.getOrNull()
-        }
-
-        audioRecord = record
-        record.startRecording()
+        registerRecordingCallback()
 
         captureJob = engineScope.launch {
             val buffer = ByteArray(frameBytes)
+            var activeRecord: AudioRecord = initialRecord
             var lastMeterEmitMs = 0L
             var lastMeterValue = 0f
+            var consecutiveZeroFrames = 0
+            var reopenAttempts = 0
+            var lastReopenMs = 0L
+
             while (isActive) {
-                val read = runCatching { record.read(buffer, 0, buffer.size) }.getOrElse { -1 }
+                if (pendingReopenRecord.compareAndSet(true, false)) {
+                    val reopened = reopenActiveRecord(
+                        frameBytes = frameBytes,
+                        preferVoiceComm = true
+                    )
+                    if (reopened != null) {
+                        activeRecord = reopened
+                        consecutiveZeroFrames = 0
+                    }
+                }
+
+                val read = runCatching { activeRecord.read(buffer, 0, buffer.size) }.getOrElse { -1 }
                 if (read > 0) {
-                    if (isMicSendingPaused) {
+                    if (isMicSendingPaused || isTransientFocusLost) {
+                        consecutiveZeroFrames = 0
                         if (lastMeterValue != 0f) {
                             lastMeterValue = 0f
                             onMicLevelUpdated?.invoke(0f)
                         }
                         continue
                     }
+
                     val rms = computeNormalizedRms(buffer, read)
                     val now = System.currentTimeMillis()
+                    if (rms > 0f) {
+                        consecutiveZeroFrames = 0
+                        reopenAttempts = 0
+                    } else {
+                        consecutiveZeroFrames++
+                        val hardwareMuted = audioManager.isMicrophoneMute
+                        // If Android silently muted our AudioRecord across an app switch (~2.4s exact zeros),
+                        // cleanly reopen AudioRecord bound to the active microphone Foreground Service.
+                        if (consecutiveZeroFrames >= 40 &&
+                            !hardwareMuted &&
+                            !isOsMicSilenced.get() &&
+                            now - lastReopenMs >= 8_000L &&
+                            reopenAttempts < 4
+                        ) {
+                            lastReopenMs = now
+                            reopenAttempts++
+                            val reopened = reopenActiveRecord(
+                                frameBytes = frameBytes,
+                                preferVoiceComm = reopenAttempts % 2 == 1
+                            )
+                            if (reopened != null) {
+                                activeRecord = reopened
+                                consecutiveZeroFrames = 0
+                                continue
+                            }
+                        }
+                    }
+
                     if (now - lastMeterEmitMs >= 85L || kotlin.math.abs(rms - lastMeterValue) >= 0.045f) {
                         lastMeterEmitMs = now
                         lastMeterValue = rms
@@ -194,6 +232,21 @@ class AndroidLiveAudioEngine(private val context: Context) {
                     val outboundSlice = if (read == buffer.size) buffer else buffer.copyOf(read)
                     onAudioChunkCaptured?.invoke(outboundSlice, rms)
                 } else if (read < 0) {
+                    if (!isActive) break
+                    if (reopenAttempts < 4) {
+                        reopenAttempts++
+                        delay(260L * reopenAttempts)
+                        if (!isActive) break
+                        val reopened = reopenActiveRecord(
+                            frameBytes = frameBytes,
+                            preferVoiceComm = reopenAttempts % 2 == 1
+                        )
+                        if (reopened != null) {
+                            activeRecord = reopened
+                            consecutiveZeroFrames = 0
+                            continue
+                        }
+                    }
                     onAudioError?.invoke("Microphone stream interrupted (code $read).")
                     break
                 }
@@ -236,6 +289,124 @@ class AndroidLiveAudioEngine(private val context: Context) {
                 onPlaybackStateChanged?.invoke(false)
             }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openAndStartAudioRecord(
+        frameBytes: Int,
+        preferVoiceComm: Boolean
+    ): AudioRecord? {
+        val inMinBuf = AudioRecord.getMinBufferSize(
+            GeminiLiveProtocol.INPUT_SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(frameBytes * 3)
+
+        val sources = if (preferVoiceComm) {
+            listOf(MediaRecorder.AudioSource.VOICE_COMMUNICATION, MediaRecorder.AudioSource.MIC)
+        } else {
+            listOf(MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+        }
+
+        for (src in sources) {
+            val candidate = runCatching {
+                AudioRecord(
+                    src,
+                    GeminiLiveProtocol.INPUT_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    inMinBuf
+                )
+            }.getOrNull() ?: continue
+
+            if (candidate.state != AudioRecord.STATE_INITIALIZED) {
+                runCatching { candidate.release() }
+                continue
+            }
+
+            synchronized(lock) {
+                releaseRecordLocked()
+                if (AcousticEchoCanceler.isAvailable()) {
+                    echoCanceler = runCatching {
+                        AcousticEchoCanceler.create(candidate.audioSessionId)?.apply { enabled = true }
+                    }.getOrNull()
+                }
+                if (NoiseSuppressor.isAvailable()) {
+                    noiseSuppressor = runCatching {
+                        NoiseSuppressor.create(candidate.audioSessionId)?.apply { enabled = true }
+                    }.getOrNull()
+                }
+                audioRecord = candidate
+                activeRecordSessionId = candidate.audioSessionId
+            }
+
+            val started = runCatching {
+                candidate.startRecording()
+                candidate.recordingState == AudioRecord.RECORDSTATE_RECORDING
+            }.getOrDefault(false)
+
+            if (started) {
+                return candidate
+            }
+            synchronized(lock) {
+                releaseRecordLocked()
+            }
+        }
+        return null
+    }
+
+    private fun reopenActiveRecord(
+        frameBytes: Int,
+        preferVoiceComm: Boolean
+    ): AudioRecord? {
+        synchronized(lock) {
+            releaseRecordLocked()
+        }
+        return openAndStartAudioRecord(frameBytes = frameBytes, preferVoiceComm = preferVoiceComm)
+    }
+
+    private fun releaseRecordLocked() {
+        runCatching { echoCanceler?.release() }
+        echoCanceler = null
+        runCatching { noiseSuppressor?.release() }
+        noiseSuppressor = null
+        runCatching {
+            audioRecord?.stop()
+            audioRecord?.release()
+        }
+        audioRecord = null
+        activeRecordSessionId = AudioManager.AUDIO_SESSION_ID_GENERATE
+    }
+
+    private fun registerRecordingCallback() {
+        unregisterRecordingCallback()
+        val cb = object : AudioManager.AudioRecordingCallback() {
+            override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
+                val sid = activeRecordSessionId
+                if (sid == AudioManager.AUDIO_SESSION_ID_GENERATE) return
+                val mine = configs.firstOrNull { it.clientAudioSessionId == sid } ?: return
+                val silenced = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    mine.isClientSilenced
+                } else {
+                    false
+                }
+                val wasSilenced = isOsMicSilenced.getAndSet(silenced)
+                if (wasSilenced && !silenced) {
+                    pendingReopenRecord.set(true)
+                }
+            }
+        }
+        runCatching {
+            audioManager.registerAudioRecordingCallback(cb, null)
+            recordingCallback = cb
+        }
+    }
+
+    private fun unregisterRecordingCallback() {
+        recordingCallback?.let { cb ->
+            runCatching { audioManager.unregisterAudioRecordingCallback(cb) }
+        }
+        recordingCallback = null
     }
 
     fun isPlaybackOrTailActive(): Boolean {
@@ -282,10 +453,14 @@ class AndroidLiveAudioEngine(private val context: Context) {
     }
 
     fun stopAll() {
+        unregisterRecordingCallback()
         captureJob?.cancel()
         captureJob = null
         playbackJob?.cancel()
         playbackJob = null
+        isTransientFocusLost = false
+        isOsMicSilenced.set(false)
+        pendingReopenRecord.set(false)
 
         while (playbackQueue.tryReceive().isSuccess) {
             // Drain
@@ -293,16 +468,7 @@ class AndroidLiveAudioEngine(private val context: Context) {
         playbackQueue.close()
 
         synchronized(lock) {
-            runCatching { echoCanceler?.release() }
-            echoCanceler = null
-            runCatching { noiseSuppressor?.release() }
-            noiseSuppressor = null
-
-            runCatching {
-                audioRecord?.stop()
-                audioRecord?.release()
-            }
-            audioRecord = null
+            releaseRecordLocked()
 
             runCatching {
                 audioTrack?.pause()
@@ -332,10 +498,30 @@ class AndroidLiveAudioEngine(private val context: Context) {
             )
             .setWillPauseWhenDucked(false)
             .setOnAudioFocusChangeListener { change ->
-                if (change == AudioManager.AUDIOFOCUS_LOSS ||
-                    change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-                ) {
-                    onAudioFocusLost?.invoke()
+                when (change) {
+                    AudioManager.AUDIOFOCUS_LOSS -> {
+                        // Permanent focus loss (e.g. phone call / music player started)
+                        isTransientFocusLost = false
+                        onAudioFocusLost?.invoke()
+                    }
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                        // Brief focus interruption (e.g. opening WhatsApp or notification chime):
+                        // hold mic briefly without pausing/killing Skydive, then auto-resume on GAIN.
+                        isTransientFocusLost = true
+                    }
+                    AudioManager.AUDIOFOCUS_GAIN,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK -> {
+                        val wasTransient = isTransientFocusLost
+                        isTransientFocusLost = false
+                        if (wasTransient) {
+                            runCatching {
+                                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                                applyAudioRouting(currentOutputMode)
+                            }
+                            pendingReopenRecord.set(true)
+                        }
+                    }
                 }
             }
             .build()

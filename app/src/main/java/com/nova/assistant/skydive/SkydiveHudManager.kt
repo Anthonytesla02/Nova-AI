@@ -3,11 +3,13 @@ package com.nova.assistant.skydive
 import android.content.Context
 import android.graphics.PixelFormat
 import android.provider.Settings
+import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
+import com.nova.assistant.R
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -149,37 +151,39 @@ class SkydiveHudManager(
     private var isSteerInputOpen: Boolean = false
 
     val isAttached: Boolean
-        get() = annotationView != null || pillContainer != null
+        get() = annotationView?.isAttachedToWindow == true && pillContainer?.isAttachedToWindow == true
 
     suspend fun showHudIfPermitted(): Boolean = withContext(Dispatchers.Main.immediate) {
         if (isAttached) return@withContext true
-
-        val accService = NovaAccessibilityService.instance
-        val windowType: Int
-        val hostContext: Context
-        when {
-            accService != null -> {
-                hostContext = accService
-                windowType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-            }
-            Settings.canDrawOverlays(appContext) -> {
-                hostContext = appContext
-                windowType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            }
-            else -> return@withContext false
-        }
-
-        val wm = hostContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        activeWindowManager = wm
-
-        runCatching {
-            attachAnnotationWindow(hostContext, wm, windowType)
-            attachControlPillWindow(hostContext, wm, windowType)
-            true
-        }.getOrElse {
+        if (annotationView != null || pillContainer != null) {
             hideHud()
-            false
         }
+
+        val candidates = mutableListOf<Pair<Context, Int>>()
+        val accService = NovaAccessibilityService.instance
+        if (accService != null) {
+            candidates += accService to WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        }
+        if (Settings.canDrawOverlays(appContext)) {
+            candidates += appContext to WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        }
+        if (candidates.isEmpty()) return@withContext false
+
+        for ((rawContext, windowType) in candidates) {
+            val themedContext = ContextThemeWrapper(rawContext, R.style.Theme_NovaAssistant)
+            val wm = rawContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            activeWindowManager = wm
+            val attached = runCatching {
+                attachAnnotationWindow(themedContext, wm, windowType)
+                attachControlPillWindow(themedContext, wm, windowType)
+                true
+            }.getOrElse {
+                hideHud()
+                false
+            }
+            if (attached) return@withContext true
+        }
+        false
     }
 
     suspend fun hideHud() = withContext(Dispatchers.Main.immediate) {

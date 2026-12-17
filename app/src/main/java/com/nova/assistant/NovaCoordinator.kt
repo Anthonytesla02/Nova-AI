@@ -480,12 +480,10 @@ class NovaCoordinator(
         }
         scope.launch {
             liveVoiceProvider.liveVoiceState.collect { state ->
-                if (state == LiveVoiceState.DISCONNECTED || state == LiveVoiceState.ERROR) {
+                if (state == LiveVoiceState.DISCONNECTED) {
                     LiveVoiceForegroundService.stop(context)
-                    if (state == LiveVoiceState.DISCONNECTED) {
-                        resetSkydiveUiState()
-                        skydiveHudManager.hideHud()
-                    }
+                    resetSkydiveUiState()
+                    skydiveHudManager.hideHud()
                 }
             }
         }
@@ -864,8 +862,10 @@ class NovaCoordinator(
     }
 
     fun resumeLiveVoice() {
-        ensureLiveBackgroundServiceIfNeeded(settings.value, voiceSessionMode.value)
-        liveVoiceProvider.resumeSession()
+        scope.launch {
+            ensureLiveBackgroundServiceIfNeeded(settings.value, voiceSessionMode.value)
+            liveVoiceProvider.resumeSession()
+        }
     }
 
     fun interruptLiveVoice() {
@@ -959,21 +959,31 @@ class NovaCoordinator(
     fun onHostAppBackgrounded() {
         isHostAppInForeground = false
         wakeWordManager.setAppForeground(false)
-        if (voiceSessionMode.value == VoiceSessionMode.SKYDIVE_COPILOT &&
-            liveVoiceState.value != LiveVoiceState.DISCONNECTED &&
-            liveVoiceState.value != LiveVoiceState.PAUSED
+        val state = liveVoiceState.value
+        val mode = voiceSessionMode.value
+
+        // Skydive Co-Pilot MUST stay alive across third-party apps and show its floating HUD + cursor immediately
+        if (mode == VoiceSessionMode.SKYDIVE_COPILOT &&
+            state != LiveVoiceState.DISCONNECTED &&
+            state != LiveVoiceState.PAUSED
         ) {
-            scope.launch { syncSkydiveHudVisibility() }
+            scope.launch {
+                if (!LiveVoiceForegroundService.isRunningOrStarting()) {
+                    ensureLiveBackgroundServiceIfNeeded(settings.value, mode)
+                }
+                syncSkydiveHudVisibility()
+            }
+            return
         }
+
         if (wakeWordManager.isHandsFreeWakeSessionActive()) {
             // Preserve hands-free "Hey Nova" Gemini Live sessions running across apps
             return
         }
-        val state = liveVoiceState.value
+
         val canStayAliveAcrossApps = settings.value.keepVoiceActiveInBackground &&
-            (voiceSessionMode.value == VoiceSessionMode.COMPANION ||
-                voiceSessionMode.value == VoiceSessionMode.SKYDIVE_COPILOT) &&
-            (WakeWordService.getActiveService() != null || LiveVoiceForegroundService.isRunning())
+            mode == VoiceSessionMode.COMPANION &&
+            (WakeWordService.getActiveService() != null || LiveVoiceForegroundService.isRunningOrStarting())
         if (canStayAliveAcrossApps && state != LiveVoiceState.DISCONNECTED && state != LiveVoiceState.PAUSED) {
             return
         }
@@ -1597,7 +1607,12 @@ class NovaCoordinator(
                 val prevPkg = accessibility.activePackageName()
                 val resolved = InstalledAppsResolver.resolveApp(context, action.appName, null)
                 if (resolved != null) {
-                    accessibility.markProgrammaticActionWindow(2_400L)
+                    // Guarantee microphone FGS + floating Skydive HUD & AI cursor are active BEFORE leaving Nova
+                    if (!LiveVoiceForegroundService.isRunning()) {
+                        ensureLiveBackgroundServiceIfNeeded(settings.value, VoiceSessionMode.SKYDIVE_COPILOT)
+                    }
+                    skydiveHudManager.showHudIfPermitted()
+                    accessibility.markProgrammaticActionWindow(2_600L)
                     val launched = runCatching {
                         context.startActivity(resolved.launchIntent)
                         true
@@ -1769,6 +1784,14 @@ class NovaCoordinator(
         speechRecognizer.stopListening()
         textToSpeech.stop()
         val s = settingsRepository.settingsFlow.first()
+        // Promote dedicated microphone FGS + wake lock while WakeWordService is still active so Android 14/15
+        // keeps Live Voice audio alive smoothly even if the screen is locked or another app is in front.
+        LiveVoiceForegroundService.startAndAwaitReady(
+            context = context,
+            screenVisionReady = PermissionHelper.isAccessibilityServiceEnabled(context),
+            isSkydive = false,
+            timeoutMs = 900L
+        )
         val memorySnapshot = buildMemoryPromptSnapshot()
         liveVoiceProvider.startSession(
             config = LiveSessionRequestConfig(
@@ -1782,22 +1805,24 @@ class NovaCoordinator(
         )
     }
 
-    private fun ensureLiveBackgroundServiceIfNeeded(
+    private suspend fun ensureLiveBackgroundServiceIfNeeded(
         settings: NovaSettings,
         mode: VoiceSessionMode
     ) {
-        val allowsBackground = mode == VoiceSessionMode.COMPANION || mode == VoiceSessionMode.SKYDIVE_COPILOT
-        if (!allowsBackground || !settings.keepVoiceActiveInBackground) {
+        val isSkydive = mode == VoiceSessionMode.SKYDIVE_COPILOT
+        val shouldRunForegroundMic = isSkydive ||
+            (mode == VoiceSessionMode.COMPANION && settings.keepVoiceActiveInBackground)
+        if (!shouldRunForegroundMic) {
             LiveVoiceForegroundService.stop(context)
             return
         }
-        if (WakeWordService.getActiveService() != null) {
-            // WakeWordService already owns the active microphone foreground service slot
-            return
-        }
-        LiveVoiceForegroundService.startOrUpdate(
+        // Always start & await LiveVoiceForegroundService BEFORE opening AudioRecord so Android 14/15
+        // binds microphone capability to the Foreground Service rather than only to MainActivity.
+        LiveVoiceForegroundService.startAndAwaitReady(
             context = context,
-            screenVisionReady = PermissionHelper.isAccessibilityServiceEnabled(context)
+            screenVisionReady = PermissionHelper.isAccessibilityServiceEnabled(context),
+            isSkydive = isSkydive,
+            timeoutMs = 1_400L
         )
     }
 

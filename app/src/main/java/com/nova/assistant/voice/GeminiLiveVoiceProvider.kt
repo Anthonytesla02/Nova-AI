@@ -617,6 +617,7 @@ class GeminiLiveVoiceProvider(
 
         connectJob = scope.launch {
             if (!isReconnect) {
+                runCatching { httpClient.connectionPool.evictAll() }
                 val audioResult = audioEngine.startDuplexAudio(
                     outputMode = LiveAudioOutputMode.fromRaw(config.settings.voiceAudioOutputMode),
                     playbackSpeed = config.settings.geminiLiveSpeed

@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.PowerManager
 import com.nova.assistant.data.preferences.NovaSettings
 import com.nova.assistant.data.preferences.SettingsRepository
 import com.nova.assistant.domain.LiveVoiceState
@@ -203,7 +204,7 @@ class WakeWordManager(
         val curState = _status.value.state
         val isHealthy = service != null &&
             service.isActivelyCapturing() &&
-            !service.isAudioStreamStaleOrSilenced() &&
+            !service.needsPostSleepRefresh() &&
             curState == WakeWordState.LISTENING
 
         if (isHealthy) {
@@ -276,7 +277,6 @@ class WakeWordManager(
             )
         }
 
-        WakeWordBootGuard.markAttemptStarted(context)
         val started = WakeWordService.startStandby(context)
         if (started.isFailure) {
             val err = started.exceptionOrNull()?.localizedMessage
@@ -445,7 +445,8 @@ class WakeWordManager(
                 val cur = _status.value.state
                 if (cur != WakeWordState.LISTENING &&
                     cur != WakeWordState.STARTING &&
-                    cur != WakeWordState.RETURNING_TO_STANDBY
+                    cur != WakeWordState.RETURNING_TO_STANDBY &&
+                    cur != WakeWordState.ERROR
                 ) {
                     return@withLock
                 }
@@ -477,67 +478,83 @@ class WakeWordManager(
     }
 
     private suspend fun performWakeToLiveHandoff() {
-        val settingsSnapshot = settingsRepository.settingsFlow.first()
-        val wwSettings = settingsSnapshot.toWakeWordSettings()
-
-        // Allow Android audio HAL a brief settle window after AudioRecord.release()
-        delay(85L)
-
-        updateStatus {
-            copy(
-                state = WakeWordState.CONNECTING,
-                statusMessage = "Connecting to Gemini Live...",
-                micHardwareReleased = true
-            )
-        }
-
-        handsFreeWakeSessionActive = true
-        if (isAppForeground) {
-            onRequestOpenVoiceUiIfForeground()
-        }
-
-        var connected = false
-        isConnectingLiveFromWake = true
-        try {
-            startLiveConversationFromWake()
-
-            // Wait up to 12 seconds for Gemini Live WebSocket SetupComplete -> LISTENING
-            val startMs = System.currentTimeMillis()
-            while (System.currentTimeMillis() - startMs < 12_000L) {
-                val state = liveVoiceProvider.liveVoiceState.value
-                if (state == LiveVoiceState.LISTENING || state == LiveVoiceState.SPEAKING) {
-                    connected = true
-                    break
-                }
-                if (state == LiveVoiceState.ERROR || state == LiveVoiceState.DISCONNECTED) {
-                    break
-                }
-                delay(100L)
+        val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val handoffWakeLock = runCatching {
+            powerManager?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Nova:WakeHandoff")?.apply {
+                setReferenceCounted(false)
+                acquire(16_000L)
             }
+        }.getOrNull()
+
+        try {
+            val settingsSnapshot = settingsRepository.settingsFlow.first()
+            val wwSettings = settingsSnapshot.toWakeWordSettings()
+
+            // Allow Android audio HAL a brief settle window after AudioRecord.release()
+            delay(85L)
+
+            updateStatus {
+                copy(
+                    state = WakeWordState.CONNECTING,
+                    statusMessage = "Connecting to Gemini Live...",
+                    micHardwareReleased = true
+                )
+            }
+
+            handsFreeWakeSessionActive = true
+            if (isAppForeground) {
+                onRequestOpenVoiceUiIfForeground()
+            }
+
+            var connected = false
+            isConnectingLiveFromWake = true
+            try {
+                startLiveConversationFromWake()
+
+                // Wait up to 14 seconds for Gemini Live WebSocket SetupComplete -> LISTENING (allows Doze radio wake)
+                val startMs = System.currentTimeMillis()
+                while (System.currentTimeMillis() - startMs < 14_000L) {
+                    val state = liveVoiceProvider.liveVoiceState.value
+                    if (state == LiveVoiceState.LISTENING || state == LiveVoiceState.SPEAKING) {
+                        connected = true
+                        break
+                    }
+                    if (state == LiveVoiceState.ERROR || state == LiveVoiceState.DISCONNECTED) {
+                        break
+                    }
+                    delay(100L)
+                }
+            } finally {
+                isConnectingLiveFromWake = false
+            }
+
+            if (!connected) {
+                val err = liveVoiceProvider.errorMessage.value
+                    ?: "Could not reach Nova Live right now."
+                endConversationAndReturnIfEnabled(spokenNotice = err, waitShortErrorMs = false)
+                return
+            }
+
+            // Play crisp non-echoing "I'm listening." confirmation BEFORE opening Live upstream mic
+            speakLiveSafePrompt(wwSettings.acknowledgePhrase, settingsSnapshot, playFallbackChime = true)
+
+            updateStatus {
+                copy(
+                    state = WakeWordState.CONVERSATION,
+                    errorMessage = null,
+                    statusMessage = "Hands-free conversation active",
+                    timeoutPhase = WakeWordTimeoutPhase.MONITORING
+                )
+            }
+
+            startSmartTimeoutMonitor(settingsSnapshot, wwSettings)
         } finally {
-            isConnectingLiveFromWake = false
+            runCatching {
+                if (handoffWakeLock?.isHeld == true) {
+                    handoffWakeLock.release()
+                }
+            }
         }
-
-        if (!connected) {
-            val err = liveVoiceProvider.errorMessage.value
-                ?: "Could not reach Nova Live right now."
-            endConversationAndReturnIfEnabled(spokenNotice = err, waitShortErrorMs = false)
-            return
-        }
-
-        // Play crisp non-echoing "I'm listening." confirmation BEFORE opening Live upstream mic
-        speakLiveSafePrompt(wwSettings.acknowledgePhrase, settingsSnapshot, playFallbackChime = true)
-
-        updateStatus {
-            copy(
-                state = WakeWordState.CONVERSATION,
-                errorMessage = null,
-                statusMessage = "Hands-free conversation active",
-                timeoutPhase = WakeWordTimeoutPhase.MONITORING
-            )
-        }
-
-        startSmartTimeoutMonitor(settingsSnapshot, wwSettings)
     }
 
     private fun startSmartTimeoutMonitor(
@@ -683,6 +700,19 @@ class WakeWordManager(
 
         scope.launch {
             try {
+                val ww = settingsRepository.settingsFlow.first().toWakeWordSettings()
+                latestSettings = ww
+                val canStandby = ww.enabled &&
+                    PermissionHelper.isMicrophoneGranted(context) &&
+                    wakeWordEngine.areModelAssetsAvailable()
+
+                // Promote WakeWordService (with mic paused) BEFORE ending LiveVoiceForegroundService so
+                // Android 14/15 never rejects starting standby from the background over another app.
+                if (canStandby && WakeWordService.getActiveService() == null) {
+                    WakeWordService.prepareStandbyPaused(context)
+                    delay(120L)
+                }
+
                 // Immediately terminate cloud audio/video stream so zero background processing continues
                 endLiveConversation()
                 audioProcessor.suppressForMs(2_600L)
@@ -691,12 +721,6 @@ class WakeWordManager(
                     playSleepChime()
                 }
                 delay(180L)
-
-                val ww = settingsRepository.settingsFlow.first().toWakeWordSettings()
-                latestSettings = ww
-                val canStandby = ww.enabled &&
-                    PermissionHelper.isMicrophoneGranted(context) &&
-                    wakeWordEngine.areModelAssetsAvailable()
 
                 if (canStandby) {
                     updateStatus {
@@ -709,7 +733,7 @@ class WakeWordManager(
                     }
                     val activeService = WakeWordService.getActiveService()
                     if (activeService != null) {
-                        activeService.startOrResumeCapture()
+                        activeService.startOrResumeCapture(forceReopen = true)
                     } else {
                         val started = WakeWordService.startStandby(context)
                         if (started.isFailure) {

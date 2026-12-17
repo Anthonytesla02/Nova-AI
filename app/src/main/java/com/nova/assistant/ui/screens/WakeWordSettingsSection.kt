@@ -1,9 +1,6 @@
 package com.nova.assistant.ui.screens
 
-import android.content.Intent
 import android.os.Build
-import android.os.PowerManager
-import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -99,10 +96,7 @@ fun WakeWordSettingsSection(
         WakeWordState.DISABLED -> NovaTextSecondary
     }
 
-    val isBatteryUnrestricted = remember(permissions) {
-        val pm = context.getSystemService(PowerManager::class.java)
-        pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
-    }
+    val isBatteryUnrestricted = permissions.batteryOptimizationIgnored
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
@@ -578,7 +572,7 @@ fun WakeWordSettingsSection(
                                 text = if (isBatteryUnrestricted) {
                                     "Battery optimization is Unrestricted"
                                 } else {
-                                    "Background Reliability (Android 14+ & HONOR MagicOS)"
+                                    "Background Reliability (Android 14+, HiOS/XOS, MagicOS)"
                                 },
                                 style = MaterialTheme.typography.labelLarge,
                                 color = if (isBatteryUnrestricted) NovaEmerald else NovaCyan,
@@ -586,23 +580,37 @@ fun WakeWordSettingsSection(
                             )
                         }
                         Text(
-                            text = "To prevent Android or MagicOS from stopping standby in the background: set Battery to Unrestricted, and in Phone Settings -> Battery -> App launch for Nova, switch off Manage automatically and allow Run in background.",
+                            text = if (isBatteryUnrestricted) {
+                                "Unrestricted battery is active so \"Hey Nova\" and Skydive stay alive during long sleep and across other apps. On Tecno/Infinix/HONOR phones, also lock Nova in Recent Apps if the OS still kills it overnight."
+                            } else {
+                                "Tap Allow Unrestricted below so Android, HiOS/XOS, or MagicOS never kills \"Hey Nova\" during long sleep or cuts off Skydive when switching to apps like WhatsApp."
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = NovaTextSecondary
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
                                 onClick = {
-                                    val batteryIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    val directIntent = if (!isBatteryUnrestricted) {
+                                        PermissionHelper.buildRequestIgnoreBatteryOptimizationsIntent(context)
+                                    } else {
+                                        PermissionHelper.buildBatteryOptimizationListIntent()
+                                    }
                                     runCatching {
-                                        context.startActivity(batteryIntent)
+                                        context.startActivity(directIntent)
                                     }.onFailure {
-                                        context.startActivity(PermissionHelper.buildAppDetailsIntent(context))
+                                        runCatching {
+                                            context.startActivity(PermissionHelper.buildBatteryOptimizationListIntent())
+                                        }.onFailure {
+                                            context.startActivity(PermissionHelper.buildAppDetailsIntent(context))
+                                        }
                                     }
                                 }
                             ) {
-                                Text("Battery Settings", color = NovaCyan)
+                                Text(
+                                    text = if (isBatteryUnrestricted) "Battery Settings" else "Allow Unrestricted",
+                                    color = if (isBatteryUnrestricted) NovaEmerald else NovaCyan
+                                )
                             }
                             OutlinedButton(
                                 onClick = {

@@ -94,7 +94,8 @@ data class PermissionSnapshot(
     val overlayGranted: Boolean,
     val accessibilityEnabled: Boolean,
     val notificationsGranted: Boolean,
-    val locationGranted: Boolean = false
+    val locationGranted: Boolean = false,
+    val batteryOptimizationIgnored: Boolean = false
 )
 
 enum class AvatarCueType {
