@@ -67,9 +67,19 @@ class LiveVoiceForegroundService : Service() {
                 return START_NOT_STICKY
             }
 
-            ACTION_START_OR_UPDATE, null -> {
-                val screenVisionReady = intent?.getBooleanExtra(EXTRA_SCREEN_VISION_READY, true) ?: true
-                val isSkydive = intent?.getBooleanExtra(EXTRA_IS_SKYDIVE, lastRequestedSkydive) ?: lastRequestedSkydive
+            null -> {
+                // OS restarted service after process death — no active WebSocket exists in the new process.
+                // Exit cleanly instead of holding an idle foreground notification; WakeWordService handles persistent standby.
+                runningFlag.set(false)
+                startPendingFlag.set(false)
+                releaseWakeLock()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+
+            ACTION_START_OR_UPDATE -> {
+                val screenVisionReady = intent.getBooleanExtra(EXTRA_SCREEN_VISION_READY, true)
+                val isSkydive = intent.getBooleanExtra(EXTRA_IS_SKYDIVE, lastRequestedSkydive)
                 lastRequestedSkydive = isSkydive
                 val promoted = promoteToForeground(
                     accessibilityReady = screenVisionReady,
@@ -87,7 +97,7 @@ class LiveVoiceForegroundService : Service() {
                 startPendingFlag.set(false)
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

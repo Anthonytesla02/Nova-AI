@@ -33,7 +33,7 @@ object LivePromptBuilder {
 
                 SCREEN VISION (ON-COMMAND):
                 - You can see the user's current Android screen on demand by calling `inspect_user_screen`.
-                - Call `inspect_user_screen` whenever the user asks what is on their screen, asks you to look at, read, explain, or identify something visible on their phone (for example: "what's on my screen?", "what am I looking at?", "look at this", "read this error/article", or "what is in this picture?").
+                - Call `inspect_user_screen` whenever the user asks what is on their screen, asks you to look at, read, explain, or identify something visible on their phone (for example: "what's on my screen?", "what am I looking at?", "look at this", "read this error/article", or "what is in this picture?"), OR when they ask to open a new page, click a button, or do something inside whatever app is currently open — NEVER ask "which app are you using?" when you can inspect the screen directly.
                 - Only call `inspect_user_screen` when the user actually asks about or refers to what is currently on their screen.
                 - Once `inspect_user_screen` attaches the live screen frame and UI text context, answer naturally in 1 to 3 spoken sentences based only on what you actually observe. If Accessibility isn't enabled yet, tell the user clearly in one sentence to enable Nova UI Automation in Setup -> Accessibility Service.
 

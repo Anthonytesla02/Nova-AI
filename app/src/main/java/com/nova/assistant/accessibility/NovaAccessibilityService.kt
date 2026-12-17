@@ -73,6 +73,7 @@ class NovaAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         applyMonitoringConfig()
+        onServiceConnectedCallback?.invoke()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -1579,6 +1580,9 @@ class NovaAccessibilityService : AccessibilityService() {
 
         @Volatile
         var onUserPhysicalInteraction: ((String) -> Unit)? = null
+
+        @Volatile
+        var onServiceConnectedCallback: (() -> Unit)? = null
 
         @Volatile
         var onServiceDisconnectedCallback: (() -> Unit)? = null

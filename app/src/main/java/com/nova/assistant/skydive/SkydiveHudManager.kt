@@ -75,6 +75,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -149,13 +150,14 @@ class SkydiveHudManager(
     private var pillExactX: Float = 28f
     private var pillExactY: Float = 84f
     private var isSteerInputOpen: Boolean = false
+    private var hudAdded: Boolean = false
 
     val isAttached: Boolean
-        get() = annotationView?.isAttachedToWindow == true && pillContainer?.isAttachedToWindow == true
+        get() = hudAdded && annotationView != null && pillContainer != null
 
     suspend fun showHudIfPermitted(): Boolean = withContext(Dispatchers.Main.immediate) {
         if (isAttached) return@withContext true
-        if (annotationView != null || pillContainer != null) {
+        if (annotationView != null || pillContainer != null || hudAdded) {
             hideHud()
         }
 
@@ -176,6 +178,7 @@ class SkydiveHudManager(
             val attached = runCatching {
                 attachAnnotationWindow(themedContext, wm, windowType)
                 attachControlPillWindow(themedContext, wm, windowType)
+                hudAdded = true
                 true
             }.getOrElse {
                 hideHud()
@@ -187,11 +190,12 @@ class SkydiveHudManager(
     }
 
     suspend fun hideHud() = withContext(Dispatchers.Main.immediate) {
+        hudAdded = false
         val wm = activeWindowManager
         pillContainer?.let { view ->
             runCatching { wm?.removeViewImmediate(view) }
         }
-        pillOwner?.onDestroy()
+        runCatching { pillOwner?.onDestroy() }
         pillContainer = null
         pillOwner = null
         pillLayoutParams = null
@@ -200,7 +204,7 @@ class SkydiveHudManager(
         annotationView?.let { view ->
             runCatching { wm?.removeViewImmediate(view) }
         }
-        annotationOwner?.onDestroy()
+        runCatching { annotationOwner?.onDestroy() }
         annotationView = null
         annotationOwner = null
         activeWindowManager = null
@@ -241,8 +245,18 @@ class SkydiveHudManager(
             PixelFormat.TRANSLUCENT
         )
 
-        val container = FrameLayout(hostContext)
+        // CRITICAL: Compose's WindowRecomposer resolves ViewTreeLifecycleOwner on the root View
+        // passed to WindowManager.addView() — setting it on BOTH container and ComposeView prevents
+        // fatal "IllegalStateException: ViewTreeLifecycleOwner not found from FrameLayout" crashes.
+        val container = FrameLayout(hostContext).apply {
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setViewTreeLifecycleOwner(owner)
+            setViewTreeViewModelStoreOwner(owner)
+            setViewTreeSavedStateRegistryOwner(owner)
+        }
         val compose = ComposeView(hostContext).apply {
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
             setViewTreeLifecycleOwner(owner)
             setViewTreeViewModelStoreOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
@@ -343,9 +357,16 @@ class SkydiveHudManager(
                 }
                 return super.onTouchEvent(event)
             }
+        }.apply {
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setViewTreeLifecycleOwner(owner)
+            setViewTreeViewModelStoreOwner(owner)
+            setViewTreeSavedStateRegistryOwner(owner)
         }
 
         val compose = ComposeView(hostContext).apply {
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
             setViewTreeLifecycleOwner(owner)
             setViewTreeViewModelStoreOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)

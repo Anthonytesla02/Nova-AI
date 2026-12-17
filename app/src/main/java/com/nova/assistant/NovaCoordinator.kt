@@ -521,6 +521,13 @@ class NovaCoordinator(
                 }
             }
         }
+        NovaAccessibilityService.onServiceConnectedCallback = {
+            scope.launch {
+                refreshPermissions()
+                syncAccessibilityMonitoring()
+                syncSkydiveHudVisibility()
+            }
+        }
         NovaAccessibilityService.onServiceDisconnectedCallback = {
             scope.launch {
                 skydiveHudManager.hideHud()
@@ -981,9 +988,9 @@ class NovaCoordinator(
             return
         }
 
-        val canStayAliveAcrossApps = settings.value.keepVoiceActiveInBackground &&
-            mode == VoiceSessionMode.COMPANION &&
-            (WakeWordService.getActiveService() != null || LiveVoiceForegroundService.isRunningOrStarting())
+        val canStayAliveAcrossApps = mode == VoiceSessionMode.COMPANION &&
+            (LiveVoiceForegroundService.isRunningOrStarting() ||
+                (settings.value.keepVoiceActiveInBackground && WakeWordService.getActiveService() != null))
         if (canStayAliveAcrossApps && state != LiveVoiceState.DISCONNECTED && state != LiveVoiceState.PAUSED) {
             return
         }
@@ -1044,8 +1051,12 @@ class NovaCoordinator(
     fun launchSkydiveOverOtherApps(minimizeNovaUi: Boolean = true) {
         refreshPermissions()
         val canWatchOverApps = _permissions.value.accessibilityEnabled
-        val shouldMinimize = minimizeNovaUi && _permissions.value.microphoneGranted && canWatchOverApps
-        _voiceModeOpen.value = !shouldMinimize
+        // Only minimize Nova to Home if Nova itself is currently in the foreground.
+        // If the user is already inside another app (e.g. ColorNote, WhatsApp, Chrome),
+        // NEVER press Home — keep their current app open and attach the Skydive HUD right over it!
+        val shouldMinimizeToHome = minimizeNovaUi && isHostAppInForeground &&
+            _permissions.value.microphoneGranted && canWatchOverApps
+        _voiceModeOpen.value = if (canWatchOverApps && _permissions.value.microphoneGranted) false else true
         if (!_permissions.value.microphoneGranted) {
             pendingStartLiveAfterMicGrant = true
             _voiceModeOpen.value = true
@@ -1053,12 +1064,11 @@ class NovaCoordinator(
         }
         startLiveSession(mode = VoiceSessionMode.SKYDIVE_COPILOT, resetTranscripts = false)
         scope.launch {
-            if (shouldMinimize) {
+            if (canWatchOverApps) {
                 skydiveHudManager.showHudIfPermitted()
+            }
+            if (shouldMinimizeToHome) {
                 NovaAccessibilityService.instance?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-            } else if (!minimizeNovaUi && canWatchOverApps) {
-                _voiceModeOpen.value = false
-                skydiveHudManager.showHudIfPermitted()
             }
         }
     }
@@ -1784,18 +1794,54 @@ class NovaCoordinator(
         speechRecognizer.stopListening()
         textToSpeech.stop()
         val s = settingsRepository.settingsFlow.first()
+        val accessibilityReady = PermissionHelper.isAccessibilityServiceEnabled(context) &&
+            NovaAccessibilityService.instance != null
+        // When woken via "Hey Nova" while the user is already inside a third-party app (not Nova),
+        // launch directly in Skydive Co-Pilot so Nova can immediately see and control that app
+        // without asking "which app are you using?" or forcing a reconnect.
+        val activeExternalPkg = NovaAccessibilityService.instance?.activePackageName()
+        val inExternalApp = !isHostAppInForeground &&
+            accessibilityReady &&
+            !activeExternalPkg.isNullOrBlank() &&
+            activeExternalPkg != context.packageName &&
+            !activeExternalPkg.contains("launcher", ignoreCase = true)
+        val wakeMode = if (inExternalApp) VoiceSessionMode.SKYDIVE_COPILOT else VoiceSessionMode.COMPANION
+        val isSkydive = wakeMode == VoiceSessionMode.SKYDIVE_COPILOT
+
         // Promote dedicated microphone FGS + wake lock while WakeWordService is still active so Android 14/15
         // keeps Live Voice audio alive smoothly even if the screen is locked or another app is in front.
         LiveVoiceForegroundService.startAndAwaitReady(
             context = context,
-            screenVisionReady = PermissionHelper.isAccessibilityServiceEnabled(context),
-            isSkydive = false,
+            screenVisionReady = accessibilityReady,
+            isSkydive = isSkydive,
             timeoutMs = 900L
         )
+        if (isSkydive) {
+            _skydiveAnnotations.value = emptyList()
+            _pendingSkydiveApproval.value = null
+            _skydiveStatus.value = SkydiveStatusSnapshot(
+                state = SkydiveState.WATCHING,
+                speedTier = SkydiveSpeedTier.fromRaw(s.skydiveSpeedTier),
+                caption = "Streaming screen & cursor live",
+                activePackageShort = activeExternalPkg?.substringAfterLast('.'),
+                annotationsEnabled = s.skydiveAnnotationsEnabled,
+                cursorEnabled = s.skydiveCursorEnabled
+            )
+            _skydiveCursor.value = SkydiveCursorState(
+                visible = s.skydiveCursorEnabled,
+                xNorm = 500f,
+                yNorm = 520f,
+                phase = if (s.skydiveCursorEnabled) SkydiveCursorPhase.IDLE else SkydiveCursorPhase.HIDDEN,
+                label = if (s.skydiveCursorEnabled) "Ready" else null,
+                actionToken = System.nanoTime()
+            )
+            skydiveHudManager.showHudIfPermitted()
+        }
+        syncAccessibilityMonitoring()
         val memorySnapshot = buildMemoryPromptSnapshot()
         liveVoiceProvider.startSession(
             config = LiveSessionRequestConfig(
-                mode = VoiceSessionMode.COMPANION,
+                mode = wakeMode,
                 settings = s,
                 memorySnapshot = memorySnapshot,
                 tokenEndpointUrl = s.geminiTokenEndpointUrl,
@@ -1975,13 +2021,19 @@ class NovaCoordinator(
             lower.contains("guide me on screen") ||
             lower.contains("control my screen")
         ) {
-            launchSkydiveOverOtherApps(minimizeNovaUi = permissions.value.accessibilityEnabled)
-            return "Switched to Skydive Co-Pilot mode — I have full AI mouse cursor control and can now complete your multi-step task on screen."
+            launchSkydiveOverOtherApps(minimizeNovaUi = isHostAppInForeground && permissions.value.accessibilityEnabled)
+            return "Switched to Skydive Co-Pilot mode — I have full AI mouse cursor control and can now see and complete your task on screen."
         }
 
         val savedSkills = skillDao.getAllSkillsSnapshot()
         val skillMatch = SkillMatcher.findBestMatch(command, savedSkills)
         if (skillMatch != null && (SkillMatcher.hasRunSkillIntent(command) || skillMatch.score >= 82)) {
+            LiveVoiceForegroundService.startAndAwaitReady(
+                context = context,
+                screenVisionReady = PermissionHelper.isAccessibilityServiceEnabled(context),
+                isSkydive = voiceSessionMode.value == VoiceSessionMode.SKYDIVE_COPILOT,
+                timeoutMs = 900L
+            )
             launchSkillWorkflow(skillMatch.skill, skillMatch.extractedParameters)
             return "Started saved skill ${skillMatch.skill.name}. If it needs parameters or confirmation, check the prompt on screen."
         }
@@ -1989,6 +2041,13 @@ class NovaCoordinator(
         val routed = OfflineCommandRouter.route(command)
         val plan = routed?.automationPlan
         if (plan != null) {
+            // Ensure microphone FGS is promoted BEFORE leaving Nova to open another app so live voice never pauses/drops
+            LiveVoiceForegroundService.startAndAwaitReady(
+                context = context,
+                screenVisionReady = PermissionHelper.isAccessibilityServiceEnabled(context),
+                isSkydive = voiceSessionMode.value == VoiceSessionMode.SKYDIVE_COPILOT,
+                timeoutMs = 900L
+            )
             val convId = ensureActiveConversation()
             val s = settingsRepository.settingsFlow.first()
             handleAutomationPlan(convId, command, plan, s)

@@ -30,6 +30,7 @@
 14. [Build Configuration, Unit Tests & Codemagic CI/CD](#14-build-configuration-unit-tests--codemagic-cicd)
 15. [Developer Extension Recipes (How to Modify & Extend Nova)](#15-developer-extension-recipes-how-to-modify--extend-nova)
 16. [Complete File Directory](#16-complete-file-directory)
+17. [Reported Issues, Root-Cause Forensics & Implemented Fixes](#17-reported-issues-root-cause-forensics--implemented-fixes)
 
 ---
 
@@ -899,3 +900,68 @@ CREATE TABLE notes_tasks (
 - **Unit Tests (`app/src/test/java/com/nova/assistant`)**: `ActionPlanParserTest.kt`, `AvatarGazeMathTest.kt`, `GeminiLiveProtocolTest.kt`, `GroqModelSelectionTest.kt`, `LivePromptBuilderTest.kt`, `LiveTurnAutoMuteControllerTest.kt`, `OfflineCommandRouterTest.kt`, `Phase3IntelligenceAndMemoryTest.kt`, `SkillMatcherAndWorkflowTest.kt`, `SkydiveSystemTest.kt`, `WakeWordSystemTest.kt`, `WeatherAndNotesTest.kt`
 - **Build & CI**: `build.gradle.kts`, `app/build.gradle.kts`, `gradle/libs.versions.toml`, `codemagic.yaml`
 - **Web Companion & Interactive Showcase (`src/`)**: `App.tsx`, `data/novaContent.ts`, `data/novaContent.test.ts`, `components/NovaCharacterInteractive.tsx`, `components/PipelinePlayground.tsx`, `components/ArchitectureAndGuide.tsx`, `assets/images/nova_device_showcase_1796829169702.jpg`, `assets/images/nova_neural_architecture_1796829167923.jpg`
+
+---
+
+## 17. Reported Issues, Root-Cause Forensics & Implemented Fixes
+
+This engineering ledger tracks every critical runtime, UI automation, background voice, and wake-word issue reported during real-device testing (including screen recordings on Android 14/15 & HiOS/XOS devices) together with the verified root causes and exact architectural fixes implemented.
+
+### 17.1 Fatal Process Crash the Instant Nova Leaves Its App or Opens Another App (Skydive HUD Crash)
+
+- **Reported Symptom:** Inside Nova's Voice/Skydive screen, Nova talks and responds normally, and can launch a third-party app (e.g., WhatsApp, ColorNote, Chrome) on command. However, the exact instant the other app opens (or the user leaves Nova for Android Accessibility Settings), the entire Nova app crashes in the background, Android's top-right green microphone indicator vanishes, the floating Skydive HUD and AI mouse cursor never appear, and after two rapid crashes Android stops restarting `"Hey Nova"` wake-word standby until Nova is opened manually.
+- **Root Cause:**
+  1. **Missing `ViewTreeLifecycleOwner` on Root `WindowManager` Container (`SkydiveHudManager.kt`):** Both `attachAnnotationWindow()` and `attachControlPillWindow()` wrapped `ComposeView` inside a root `FrameLayout` (`container`) and only called `setViewTreeLifecycleOwner`, `setViewTreeViewModelStoreOwner`, and `setViewTreeSavedStateRegistryOwner` on the child `ComposeView`—never on `container`. While `WindowManager.addView(container, params)` returned synchronously without error, Jetpack Compose's `WindowRecomposer` resolves `ViewTreeLifecycleOwner` from the direct root child of `ViewRootImpl` (`container`) on the next Choreographer traversal frame (`~16ms` later), throwing an uncaught main-thread `IllegalStateException: ViewTreeLifecycleOwner not found from android.widget.FrameLayout` outside `runCatching` and killing the entire `com.nova.assistant` Linux process (taking down `MainActivity`, `LiveVoiceForegroundService`, `WakeWordService`, and `NovaAccessibilityService` simultaneously).
+  2. **Frame-0 `isAttached` Tear-Down Race (`SkydiveHudManager.kt`):** Checking `annotationView?.isAttachedToWindow == true` before frame-0 traversal completed caused back-to-back calls (`OPEN_APP` -> `onHostAppBackgrounded()`) to immediately tear down and re-add the overlay windows mid-attach.
+  3. **Premature `GLOBAL_ACTION_HOME` When Already in a Third-Party App (`NovaCoordinator.kt`):** `launchSkydiveOverOtherApps(minimizeNovaUi = true)` unconditionally fired `AccessibilityService.GLOBAL_ACTION_HOME` even when the user was already inside ColorNote/WhatsApp, throwing them back to the Home screen right before Crash #2.
+- **Implemented Fixes:**
+  - Set `setViewTreeLifecycleOwner(owner)`, `setViewTreeViewModelStoreOwner(owner)`, `setViewTreeSavedStateRegistryOwner(owner)`, and `Color.TRANSPARENT` on **both** the root `FrameLayout` (`container`) and child `ComposeView`, paired with `ViewCompositionStrategy.DisposeOnDetachedFromWindow`, `ContextThemeWrapper(rawContext, R.style.Theme_NovaAssistant)`, and automatic `TYPE_ACCESSIBILITY_OVERLAY` → `TYPE_APPLICATION_OVERLAY` fallback.
+  - Replaced frame-0 `isAttachedToWindow` gating with an explicit `hudAdded` state flag so concurrent `showHudIfPermitted()` calls are idempotent and never tear down freshly added windows.
+  - Guarded `GLOBAL_ACTION_HOME` in `launchSkydiveOverOtherApps()` with `isHostAppInForeground` so switching into Skydive while inside another app never minimizes that app.
+  - Wired `NovaAccessibilityService.onServiceConnectedCallback` so enabling Accessibility immediately refreshes `PermissionSnapshot`, monitoring hooks, and Skydive HUD attachment without restarting Nova.
+
+### 17.2 Background Microphone Cutoff on App Switch & Mode Transitions (`LiveVoiceForegroundService` & `AndroidLiveAudioEngine`)
+
+- **Reported Symptom:** Switching from Translate into Skydive or opening a third-party app caused Android 14/15 to cut microphone access immediately (`LiveVoiceForegroundService.isRunning()` reported `false` and `onHostAppBackgrounded()` auto-paused the live voice session), or brief audio-focus interruptions from other apps silenced the mic permanently.
+- **Root Cause:**
+  1. Stopping `LiveVoiceForegroundService` during Translate mode cleared `runningFlag`, and re-entering Skydive did not re-promote `ServiceCompat.startForeground(..., FOREGROUND_SERVICE_TYPE_MICROPHONE)` in both `onCreate()` and `onStartCommand()` before `AudioRecord` opened.
+  2. `AndroidLiveAudioEngine` treated `AUDIOFOCUS_LOSS_TRANSIENT` like a session pause and lacked `AudioRecordingCallback` / zero-frame self-healing recovery when Android temporarily silenced the mic across app switches.
+  3. `LiveVoiceForegroundService` returned `START_STICKY`, which could leave a zombie notification without an active WebSocket after an OS kill.
+- **Implemented Fixes:**
+  - Rebuilt `LiveVoiceForegroundService` to promote `FOREGROUND_SERVICE_TYPE_MICROPHONE` in both `onCreate()` and `onStartCommand(ACTION_START_OR_UPDATE)`, hold `PARTIAL_WAKE_LOCK` (`Nova:LiveVoiceActive`), expose `startAndAwaitReady(...)` so `AudioRecord` opens only **after** FGS promotion succeeds, and exit cleanly (`START_NOT_STICKY`) on null-intent restarts while `WakeWordService` handles persistent standby.
+  - Updated `NovaCoordinator.onHostAppBackgrounded()` and `executeVoiceRoutedCommand()` so Skydive and Companion app-launch commands always promote `LiveVoiceForegroundService` beforehand and never auto-pause on app switch.
+  - Hardened `AndroidLiveAudioEngine` to pause outbound mic frames transiently on `AUDIOFOCUS_LOSS_TRANSIENT` (auto-resuming and reopening `AudioRecord` on `AUDIOFOCUS_GAIN`), monitor `AudioManager.AudioRecordingCallback` (`isClientSilenced`), detect sustained zero-frame stalls (`>= 40` frames), and self-heal `AudioRecord` by alternating `VOICE_COMMUNICATION` / `MIC` up to 4 retries.
+
+### 17.3 "Hey Nova" Wake-Word Failing After Long Sleep & Asking "Which App Are You Using?"
+
+- **Reported Symptom:** After Nova slept for extended periods (Doze/overnight), saying `"Hey Nova"` failed to wake it; users had to manually open Nova and tap Voice Mode. Additionally, waking `"Hey Nova"` while already inside another app (e.g., ColorNote) opened Companion mode without screen context, prompting Nova to ask *"Could you let me know which app you're using?"*.
+- **Root Cause:**
+  1. `WakeWordService` called `WakeWordBootGuard.markAttemptStarted()` on background retry attempts, causing 2 OS Doze kills to trip `WakeWordBootRecoveryPolicy` and permanently flip `wakeWordEnabled = false`.
+  2. During deep Doze, Android's audio HAL could hang `AudioRecord.read()` or emit 1-LSB digital silence (`<= 0.00005f`) without throwing an error; there was no heartbeat watchdog, no `ACTION_DEVICE_IDLE_MODE_CHANGED` receiver, and no `VOICE_RECOGNITION` ↔ `MIC` fallback.
+  3. Missing pre-roll buffering clipped the quiet `"Hey"` onset after hours of gated silence, and `performWakeToLiveHandoff()` lacked a temporary wake lock and stale OkHttp socket eviction (`connectionPool.evictAll()`).
+  4. `enterVoiceSleepMode()` stopped `LiveVoiceForegroundService` before starting `WakeWordService`, risking `ForegroundServiceStartNotAllowedException` on Android 14/15 when sleeping from the background.
+  5. `startLiveSessionFromWakeWord()` always started `VoiceSessionMode.COMPANION` even when woken inside a third-party app with Accessibility enabled.
+- **Implemented Fixes:**
+  - Scoped `WakeWordBootGuard` strictly around native Sherpa-ONNX initialization (`engine.initialize()`) and cleared it immediately on success so background OS kills never disable wake-word standby.
+  - Added a 15-second heartbeat watchdog (`> 12s` hung-read detection + 140-frame near-zero digital silence detection), `ACTION_DEVICE_IDLE_MODE_CHANGED` + screen-on/unlock recovery receiver, `VOICE_RECOGNITION` ↔ `MIC` source alternation, and a zero-allocation 300ms (`3`-frame) pre-roll ring buffer (`WakeWordAudioProcessor`, unit-tested in `WakeWordSystemTest`).
+  - Added a 16-second `Nova:WakeHandoff` `PARTIAL_WAKE_LOCK`, 14-second Doze radio wake connect window, `httpClient.connectionPool.evictAll()` on fresh Live sessions, and `WakeWordService.prepareStandbyPaused()` before stopping `LiveVoiceForegroundService` during Sleep Mode handoff.
+  - Updated `startLiveSessionFromWakeWord()` to wake directly into `VoiceSessionMode.SKYDIVE_COPILOT` (with live screen vision + HUD + AI cursor) whenever `"Hey Nova"` is triggered inside an external app with Accessibility enabled, and strengthened Companion's `LivePromptBuilder` rules to inspect the screen automatically instead of asking which app is open.
+  - Added `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, live `PermissionSnapshot.batteryOptimizationIgnored` tracking, and a 1-tap **Allow Unrestricted** button in **Setup → Hands-Free Wake Word** for Android 14+, HiOS/XOS, and MagicOS devices.
+
+### 17.4 Third-Party App Direct Interaction, Multi-Step Execution, AI Cursor & In-Place Note Updates
+
+- **Reported Symptom:** Earlier Skydive builds could open apps on command but struggled to click buttons, type into third-party note editors, execute long scrolls, or chain multi-step tasks autonomously (e.g., opening a notes app, tapping `+`, and typing `"Mom is coming back"` without user prompts), and editing an existing note inside Nova created a duplicate note instead of updating it in place.
+- **Root Cause:** Pure screenshot coordinate guesses drifted on dynamic layouts, `ACTION_SET_TEXT` failed silently on custom WebView/rich-text note editors without focus/clipboard paste fallback, scrolling used single short strokes, and `manage_notes_and_tasks` lacked dedicated in-place `UPDATE_NOTE` / `APPEND_NOTE` actions.
+- **Implemented Fixes:**
+  - Built indexed live UI element mapping (`captureIndexedUiElements` / `[id] Role "label" @(x,y)`) paired with multi-strategy `clickSmartElement()`, `inputTextSmart()` (with focus + `ACTION_SET_TEXT` + clipboard `ACTION_PASTE` + replace/append fallbacks), `performLongScroll()`, `scrollUntilTextVisible()`, and `steps` JSON multi-step batching.
+  - Added a fluid desktop-style AI mouse cursor (`SkydiveCursorLayer` with click/double-click/long-press sonar rings, drag trail, and typing badge) inside `SkydiveHudManager`.
+  - Added `UPDATE_NOTE`, `APPEND_NOTE`, `GET_NOTE`, and `DELETE_NOTE` to `NotesTasksHelper`, `GeminiLiveProtocol`, and `NovaCoordinator` (unit-tested in `WeatherAndNotesTest`) so existing notes update cleanly in place.
+
+### 17.5 CI Unit Test & Kotlin Compilation Fixes
+
+- **Reported Build Failures & Fixes:**
+  - `WeatherAndNotesTest`: Fixed Open-Meteo JSON test assertion formatting mismatch.
+  - `GeminiLiveProtocolTest`: Aligned Skydive tool declaration assertions with `skydive_inspect_screen` / `skydive_act_on_screen` / `skydive_annotate_screen` and client text steer frames.
+  - `NovaCoordinator.kt` / `SkydiveHudManager.kt` Kotlin 2.0.21 compile fixes: Aligned `SkydiveCursorState` constructor parameter names (`label`, `actionToken`), made `inspectSkydiveScreenForTool(reason: String?)` nullable, hoisted `dp.toPx()` out of `DrawTransform` scope, and avoided smart-cast on delegated properties.
+  - `WakeWordSystemTest`: Updated the 300ms pre-roll ring buffer test to open the acoustic energy gate via `shouldProcessFrame()` before asserting chronological flush, and made `setSelfPlaybackActive(true)` immediately clear any buffered pre-roll frames.
+
