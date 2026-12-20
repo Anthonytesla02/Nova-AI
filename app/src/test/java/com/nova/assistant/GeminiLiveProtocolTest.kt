@@ -230,6 +230,10 @@ class GeminiLiveProtocolTest {
         )
         assertTrue(skydiveFrame.contains(GeminiLiveProtocol.TOOL_SKYDIVE_ACT))
         assertTrue(skydiveFrame.contains(GeminiLiveProtocol.TOOL_SKYDIVE_ANNOTATE))
+        assertTrue(skydiveFrame.contains("\"startOfSpeechSensitivity\":\"START_SENSITIVITY_HIGH\""))
+        assertTrue(skydiveFrame.contains("\"endOfSpeechSensitivity\":\"END_SENSITIVITY_HIGH\""))
+        assertTrue(skydiveFrame.contains("\"prefixPaddingMs\":120"))
+        assertTrue(skydiveFrame.contains("\"silenceDurationMs\":380"))
 
         val steerFrame = GeminiLiveProtocol.buildClientTextTurnFrame("Skip that and open Wi-Fi instead")
         assertTrue(steerFrame.contains("\"clientContent\""))

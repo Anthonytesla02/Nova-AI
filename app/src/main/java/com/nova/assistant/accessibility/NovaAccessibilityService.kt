@@ -11,7 +11,9 @@ import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.util.Base64
+import android.util.DisplayMetrics
 import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -21,7 +23,9 @@ import com.nova.assistant.domain.AvatarCueType
 import com.nova.assistant.domain.AvatarScreenCue
 import com.nova.assistant.domain.ScrollDirection
 import com.nova.assistant.domain.SkydiveEngineHelper
+import com.nova.assistant.domain.SkydiveNodeMatcher
 import com.nova.assistant.domain.SkydiveUiElement
+import com.nova.assistant.domain.UiNodeCandidate
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -109,10 +113,17 @@ class NovaAccessibilityService : AccessibilityService() {
     private fun detectHumanTakeoverInteraction(event: AccessibilityEvent) {
         val now = System.currentTimeMillis()
         if (programmaticActionDepth.get() > 0 || now < programmaticActionSuppressUntilMs) return
-        if (now - lastTakeoverSignalMs < 750L) return
+        if (now - lastTakeoverSignalMs < 900L) return
 
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg.isBlank() || pkg == packageName || pkg == "com.android.systemui" || pkg.contains("inputmethod")) {
+            return
+        }
+
+        // Ignore trailing RecyclerView / animation scroll callbacks triggered shortly after Nova tapped or navigated
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED &&
+            now - lastProgrammaticActionEndMs < 2_200L
+        ) {
             return
         }
 
@@ -124,6 +135,33 @@ class NovaAccessibilityService : AccessibilityService() {
 
         lastTakeoverSignalMs = now
         onUserPhysicalInteraction?.invoke(reason)
+    }
+
+    /**
+     * Returns real physical display pixels INCLUDING status bar, punch-hole cutout, and
+     * navigation bar so `AccessibilityNodeInfo.getBoundsInScreen`, `takeScreenshot`, and
+     * `dispatchGesture` share an exact 1:1 coordinate space with zero vertical Y-offset drift.
+     */
+    fun getRealScreenSize(): Pair<Int, Int> {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        if (wm != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = runCatching { wm.currentWindowMetrics.bounds }.getOrNull()
+                if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    return bounds.width() to bounds.height()
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                runCatching { wm.defaultDisplay.getRealMetrics(dm) }
+                if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                    return dm.widthPixels to dm.heightPixels
+                }
+            }
+        }
+        val fallback = resources.displayMetrics
+        return fallback.widthPixels.coerceAtLeast(1) to fallback.heightPixels.coerceAtLeast(1)
     }
 
     private fun dispatchAvatarCueIfRelevant(event: AccessibilityEvent) {
@@ -308,24 +346,22 @@ class NovaAccessibilityService : AccessibilityService() {
         return roots
     }
 
-    fun captureIndexedUiElements(maxElements: Int = 45): List<SkydiveUiElement> {
+    fun captureIndexedUiElements(maxElements: Int = 72): List<SkydiveUiElement> {
         val roots = collectInteractiveRoots()
         if (roots.isEmpty()) {
             lastIndexedElements = emptyList()
             return emptyList()
         }
 
-        val metrics = resources.displayMetrics
-        val screenW = metrics.widthPixels.coerceAtLeast(1)
-        val screenH = metrics.heightPixels.coerceAtLeast(1)
+        val (screenW, screenH) = getRealScreenSize()
 
         val rawCandidates = mutableListOf<SkydiveUiElement>()
         val dedupeKeys = mutableSetOf<String>()
         val rect = Rect()
 
         for (root in roots) {
-            traverseNodes(root, depth = 0, maxDepth = 18) { node ->
-                if (rawCandidates.size >= maxElements * 2) return@traverseNodes
+            traverseNodes(root, depth = 0, maxDepth = 20) { node ->
+                if (rawCandidates.size >= maxElements * 3) return@traverseNodes
                 if (!node.isVisibleToUser) return@traverseNodes
 
                 node.getBoundsInScreen(rect)
@@ -488,8 +524,8 @@ class NovaAccessibilityService : AccessibilityService() {
         includeSummary: Boolean = false
     ): SkydiveFrameResult {
         val pkg = activePackageName()
-        val elements = if (includeSummary) captureIndexedUiElements(maxElements = 42) else emptyList()
-        val summary = if (includeSummary) SkydiveEngineHelper.formatIndexedUiMap(pkg, elements, maxElements = 42) else null
+        val elements = if (includeSummary) captureIndexedUiElements(maxElements = 68) else emptyList()
+        val summary = if (includeSummary) SkydiveEngineHelper.formatIndexedUiMap(pkg, elements, maxElements = 68) else null
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return SkydiveFrameResult(
                 activePackage = pkg,
@@ -884,8 +920,9 @@ class NovaAccessibilityService : AccessibilityService() {
 
         beginProgrammaticAction()
         try {
-            val initialMatch = captureIndexedUiElements(maxElements = 45).firstOrNull {
-                it.label.lowercase().contains(needle)
+            val initialMatch = captureIndexedUiElements(maxElements = 72).firstOrNull {
+                SkydiveNodeMatcher.labelsCompatible(it.label, needle) &&
+                    SkydiveNodeMatcher.normalizeForMatch(it.label).contains(needle)
             }
             if (initialMatch != null) return initialMatch
 
@@ -897,9 +934,9 @@ class NovaAccessibilityService : AccessibilityService() {
                     repeat = 1,
                     onStrokeStart = onStrokeStart
                 )
-                delay(280L)
-                val match = captureIndexedUiElements(maxElements = 45).firstOrNull {
-                    it.label.lowercase().contains(needle)
+                delay(180L)
+                val match = captureIndexedUiElements(maxElements = 72).firstOrNull {
+                    SkydiveNodeMatcher.normalizeForMatch(it.label).contains(needle)
                 }
                 if (match != null) return match
 
@@ -911,7 +948,7 @@ class NovaAccessibilityService : AccessibilityService() {
             }
             return null
         } finally {
-            endProgrammaticAction(1_250L)
+            endProgrammaticAction(1_600L)
         }
     }
 
@@ -935,15 +972,16 @@ class NovaAccessibilityService : AccessibilityService() {
 
     suspend fun performSwipeGesture(direction: ScrollDirection): Boolean {
         val stroke = SkydiveEngineHelper.computeScrollStrokeNorm(direction, "medium")
-        return dispatchSwipeNorm(stroke[0], stroke[1], stroke[2], stroke[3], durationMs = 310L)
+        return dispatchSwipeNorm(stroke[0], stroke[1], stroke[2], stroke[3], durationMs = 260L)
     }
 
     fun beginProgrammaticAction() {
         programmaticActionDepth.incrementAndGet()
-        markProgrammaticActionWindow(2_200L)
+        markProgrammaticActionWindow(2_400L)
     }
 
-    fun endProgrammaticAction(cooldownMs: Long = 1_350L) {
+    fun endProgrammaticAction(cooldownMs: Long = 1_650L) {
+        lastProgrammaticActionEndMs = System.currentTimeMillis()
         val remaining = programmaticActionDepth.decrementAndGet()
         if (remaining < 0) {
             programmaticActionDepth.set(0)
@@ -951,8 +989,8 @@ class NovaAccessibilityService : AccessibilityService() {
         markProgrammaticActionWindow(cooldownMs)
     }
 
-    fun markProgrammaticActionWindow(durationMs: Long = 1_150L) {
-        val until = System.currentTimeMillis() + durationMs.coerceIn(250L, 4_000L)
+    fun markProgrammaticActionWindow(durationMs: Long = 1_550L) {
+        val until = System.currentTimeMillis() + durationMs.coerceIn(300L, 4_500L)
         if (until > programmaticActionSuppressUntilMs) {
             programmaticActionSuppressUntilMs = until
         }
@@ -961,9 +999,9 @@ class NovaAccessibilityService : AccessibilityService() {
     suspend fun waitForAppLaunchReady(
         expectedPackage: String?,
         previousPackage: String?,
-        timeoutMs: Long = 2_200L
+        timeoutMs: Long = 2_000L
     ) {
-        val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(600L, 4_000L)
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(450L, 4_000L)
         while (System.currentTimeMillis() < deadline) {
             val curPkg = activePackageName()
             val switched = when {
@@ -974,11 +1012,11 @@ class NovaAccessibilityService : AccessibilityService() {
             if (switched) {
                 val elems = captureIndexedUiElements(maxElements = 24)
                 if (elems.size >= 2) {
-                    delay(220L)
+                    delay(110L)
                     return
                 }
             }
-            delay(130L)
+            delay(60L)
         }
     }
 
@@ -989,32 +1027,39 @@ class NovaAccessibilityService : AccessibilityService() {
         targetText: String?,
         targetViewId: String?
     ): Pair<Float, Float>? {
-        if (elementId != null) {
-            getLastIndexedElement(elementId)?.let { el ->
-                return el.xNorm to el.yNorm
-            }
-        }
+        val indexed = elementId?.let { getLastIndexedElement(it) }
+        val explicitText = targetText?.takeIf { it.isNotBlank() }
+        val queryText = explicitText ?: indexed?.label
+        val queryViewId = targetViewId?.takeIf { it.isNotBlank() } ?: indexed?.viewId
+        val (screenW, screenH) = getRealScreenSize()
 
-        if (!targetText.isNullOrBlank() || !targetViewId.isNullOrBlank()) {
+        if (!queryText.isNullOrBlank() || !queryViewId.isNullOrBlank()) {
             val matchedNode = findBestMatchingNodeAcrossWindows(
-                targetText = targetText,
-                targetDescription = targetText,
-                targetViewId = targetViewId,
+                targetText = queryText,
+                targetDescription = queryText,
+                targetViewId = queryViewId,
                 requireEditable = false
             )
             if (matchedNode != null) {
                 val rect = Rect()
                 matchedNode.getBoundsInScreen(rect)
                 if (!rect.isEmpty && rect.width() > 4 && rect.height() > 4) {
-                    val metrics = resources.displayMetrics
                     return SkydiveEngineHelper.pixelsToNormalized(
                         px = rect.exactCenterX(),
                         py = rect.exactCenterY(),
-                        screenWidthPx = metrics.widthPixels,
-                        screenHeightPx = metrics.heightPixels
+                        screenWidthPx = screenW,
+                        screenHeightPx = screenH
                     )
                 }
             }
+            // If an explicit targetText failed to match live, do NOT return stale coords
+            if (explicitText != null) {
+                return null
+            }
+        }
+
+        if (indexed != null && SkydiveNodeMatcher.labelsCompatible(indexed.label, explicitText)) {
+            return indexed.xNorm to indexed.yNorm
         }
 
         if (xNorm != null && yNorm != null) {
@@ -1023,20 +1068,35 @@ class NovaAccessibilityService : AccessibilityService() {
         return null
     }
 
+    /**
+     * Single-pass high-precision click resolver:
+     * 1) Runs `SkydiveNodeMatcher` ONCE across all interactive windows using real display pixels.
+     * 2) Fires `onTargetResolved` so the cursor glides smoothly right as the tap executes
+     *    (avoiding duplicate accessibility tree traversals and dead pre-click sleep).
+     * 3) Refuses to blindly tap stale or unrelated neighbor coordinates when an explicit
+     *    `targetText` is not visibly present on the live screen.
+     */
     suspend fun clickSmartElement(
         elementId: Int?,
         xNorm: Float?,
         yNorm: Float?,
         targetText: String?,
-        targetViewId: String?
+        targetViewId: String?,
+        onTargetResolved: (suspend (Float, Float) -> Unit)? = null
     ): SmartActionResult {
         beginProgrammaticAction()
         try {
             val indexed = elementId?.let { getLastIndexedElement(it) }
-            val queryText = targetText?.takeIf { it.isNotBlank() } ?: indexed?.label
-            val queryViewId = targetViewId?.takeIf { it.isNotBlank() } ?: indexed?.viewId
+            val explicitText = targetText?.takeIf { it.isNotBlank() }
+            val explicitViewId = targetViewId?.takeIf { it.isNotBlank() }
+            val indexedMatchesExplicit = indexed != null &&
+                SkydiveNodeMatcher.labelsCompatible(indexed.label, explicitText)
 
-            // 1. Prefer live semantic node match across all interactive windows
+            val queryText = explicitText ?: indexed?.label
+            val queryViewId = explicitViewId ?: if (indexedMatchesExplicit) indexed?.viewId else null
+            val (screenW, screenH) = getRealScreenSize()
+
+            // 1. Live exact/scored semantic match across ALL interactive windows
             val matchedNode = if (!queryText.isNullOrBlank() || !queryViewId.isNullOrBlank()) {
                 findBestMatchingNodeAcrossWindows(
                     targetText = queryText,
@@ -1049,49 +1109,66 @@ class NovaAccessibilityService : AccessibilityService() {
             }
 
             if (matchedNode != null) {
+                // Keep exact matched node bounds (or compact clickable ancestor if node itself is tiny/non-clickable)
                 val rect = Rect()
                 matchedNode.getBoundsInScreen(rect)
-                val metrics = resources.displayMetrics
-                val nodeNorm = if (!rect.isEmpty && rect.width() > 4 && rect.height() > 4) {
+                val clickTarget = if (matchedNode.isClickable) {
+                    matchedNode
+                } else {
+                    findClickableAncestor(matchedNode) ?: matchedNode
+                }
+                val clickRect = Rect()
+                clickTarget.getBoundsInScreen(clickRect)
+                val tapRect = if (!rect.isEmpty && rect.width() >= 20 && rect.height() >= 20) rect else clickRect
+
+                val nodeNorm = if (!tapRect.isEmpty && tapRect.width() > 4 && tapRect.height() > 4) {
                     SkydiveEngineHelper.pixelsToNormalized(
-                        rect.exactCenterX(),
-                        rect.exactCenterY(),
-                        metrics.widthPixels,
-                        metrics.heightPixels
+                        tapRect.exactCenterX(),
+                        tapRect.exactCenterY(),
+                        screenW,
+                        screenH
                     )
                 } else {
                     null
                 }
 
-                // Prefer real touch tap at exact node center (works identically on WebViews, Compose, React Native, Flutter, native Views)
-                val tapNorm = nodeNorm ?: (indexed?.let { it.xNorm to it.yNorm })
-                if (tapNorm != null) {
-                    val tapped = dispatchTapNorm(tapNorm.first, tapNorm.second)
+                if (nodeNorm != null) {
+                    onTargetResolved?.invoke(nodeNorm.first, nodeNorm.second)
+                    val tapped = dispatchTapNorm(nodeNorm.first, nodeNorm.second)
                     if (tapped) {
                         return SmartActionResult(
                             success = true,
-                            resolvedXNorm = tapNorm.first,
-                            resolvedYNorm = tapNorm.second,
-                            detail = "Clicked \"${queryText ?: "element"}\" @(${tapNorm.first.roundToInt()},${tapNorm.second.roundToInt()})"
+                            resolvedXNorm = nodeNorm.first,
+                            resolvedYNorm = nodeNorm.second,
+                            detail = "Clicked \"${queryText ?: "element"}\" @(${nodeNorm.first.roundToInt()},${nodeNorm.second.roundToInt()})"
                         )
                     }
                 }
 
-                val clickable = findClickableAncestor(matchedNode) ?: matchedNode
-                if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                if (clickTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                     return SmartActionResult(
                         success = true,
-                        resolvedXNorm = tapNorm?.first,
-                        resolvedYNorm = tapNorm?.second,
+                        resolvedXNorm = nodeNorm?.first,
+                        resolvedYNorm = nodeNorm?.second,
                         detail = "Clicked \"${queryText ?: "element"}\""
                     )
                 }
             }
 
-            // 2. Fallback to indexed element coordinates or explicit normalized (x, y)
-            val fallbackX = indexed?.xNorm ?: xNorm
-            val fallbackY = indexed?.yNorm ?: yNorm
+            // 2. Safety guard against mis-clicking wrong rows: if an explicit targetText was requested
+            //    and NOT found live, do NOT blindly click stale coordinates — force an accurate re-scan/scroll!
+            if (explicitText != null) {
+                return SmartActionResult(
+                    success = false,
+                    detail = "\"$explicitText\" is not visible on the current screen. Use SCROLL_TO_TEXT or the app's search bar instead of tapping nearby coordinates."
+                )
+            }
+
+            // 3. No explicit targetText -> allow indexed element or visual (x, y) coordinates directly
+            val fallbackX = if (indexedMatchesExplicit || explicitText == null) indexed?.xNorm ?: xNorm else xNorm
+            val fallbackY = if (indexedMatchesExplicit || explicitText == null) indexed?.yNorm ?: yNorm else yNorm
             if (fallbackX != null && fallbackY != null) {
+                onTargetResolved?.invoke(fallbackX, fallbackY)
                 val tapped = dispatchTapNorm(fallbackX, fallbackY)
                 return SmartActionResult(
                     success = tapped,
@@ -1103,52 +1180,52 @@ class NovaAccessibilityService : AccessibilityService() {
 
             return SmartActionResult(success = false, detail = "No matching target found")
         } finally {
-            endProgrammaticAction(1_200L)
+            endProgrammaticAction(1_650L)
         }
     }
 
     suspend fun dispatchTapNorm(xNorm: Float, yNorm: Float): Boolean {
-        val metrics = resources.displayMetrics
+        val (screenW, screenH) = getRealScreenSize()
         val (px, py) = SkydiveEngineHelper.normalizedToPixels(
             xNorm = xNorm,
             yNorm = yNorm,
-            screenWidthPx = metrics.widthPixels,
-            screenHeightPx = metrics.heightPixels
+            screenWidthPx = screenW,
+            screenHeightPx = screenH
         )
-        markProgrammaticActionWindow(1_200L)
+        markProgrammaticActionWindow(1_600L)
         return dispatchTapGesture(px, py)
     }
 
     suspend fun dispatchDoubleTapNorm(xNorm: Float, yNorm: Float): Boolean {
-        val metrics = resources.displayMetrics
+        val (screenW, screenH) = getRealScreenSize()
         val (px, py) = SkydiveEngineHelper.normalizedToPixels(
             xNorm = xNorm,
             yNorm = yNorm,
-            screenWidthPx = metrics.widthPixels,
-            screenHeightPx = metrics.heightPixels
+            screenWidthPx = screenW,
+            screenHeightPx = screenH
         )
-        markProgrammaticActionWindow(1_250L)
+        markProgrammaticActionWindow(1_650L)
         val p1 = Path().apply { moveTo(px, py) }
         val p2 = Path().apply { moveTo(px, py) }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(p1, 0L, 50L))
-            .addStroke(GestureDescription.StrokeDescription(p2, 130L, 50L))
+            .addStroke(GestureDescription.StrokeDescription(p1, 0L, 38L))
+            .addStroke(GestureDescription.StrokeDescription(p2, 95L, 38L))
             .build()
         return dispatchGestureAwait(gesture)
     }
 
     suspend fun dispatchLongPressNorm(xNorm: Float, yNorm: Float): Boolean {
-        val metrics = resources.displayMetrics
+        val (screenW, screenH) = getRealScreenSize()
         val (px, py) = SkydiveEngineHelper.normalizedToPixels(
             xNorm = xNorm,
             yNorm = yNorm,
-            screenWidthPx = metrics.widthPixels,
-            screenHeightPx = metrics.heightPixels
+            screenWidthPx = screenW,
+            screenHeightPx = screenH
         )
-        markProgrammaticActionWindow(1_550L)
+        markProgrammaticActionWindow(1_900L)
         val path = Path().apply { moveTo(px, py) }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 650L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 580L))
             .build()
         return dispatchGestureAwait(gesture)
     }
@@ -1158,28 +1235,28 @@ class NovaAccessibilityService : AccessibilityService() {
         y1Norm: Float,
         x2Norm: Float,
         y2Norm: Float,
-        durationMs: Long = 320L
+        durationMs: Long = 260L
     ): Boolean {
-        val metrics = resources.displayMetrics
+        val (screenW, screenH) = getRealScreenSize()
         val (sx, sy) = SkydiveEngineHelper.normalizedToPixels(
             x1Norm,
             y1Norm,
-            metrics.widthPixels,
-            metrics.heightPixels
+            screenW,
+            screenH
         )
         val (ex, ey) = SkydiveEngineHelper.normalizedToPixels(
             x2Norm,
             y2Norm,
-            metrics.widthPixels,
-            metrics.heightPixels
+            screenW,
+            screenH
         )
-        markProgrammaticActionWindow(1_250L)
+        markProgrammaticActionWindow(1_650L)
         val path = Path().apply {
             moveTo(sx, sy)
             lineTo(ex, ey)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(150L, 950L)))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(130L, 900L)))
             .build()
         return dispatchGestureAwait(gesture)
     }
@@ -1218,11 +1295,11 @@ class NovaAccessibilityService : AccessibilityService() {
             val alreadyFocused = findFocusedInputAcrossWindows()
             if (tapTarget != null && (alreadyFocused == null || xNorm != null || elementId != null || !targetText.isNullOrBlank())) {
                 dispatchTapNorm(tapTarget.first, tapTarget.second)
-                // Poll up to 680ms for keyboard/editor focus inflation
-                val deadline = System.currentTimeMillis() + 680L
+                // Poll up to 480ms at 50ms cadence for crisp keyboard/editor focus inflation
+                val deadline = System.currentTimeMillis() + 480L
                 while (System.currentTimeMillis() < deadline) {
                     if (findFocusedInputAcrossWindows() != null) break
-                    delay(85L)
+                    delay(50L)
                 }
             }
 
@@ -1416,27 +1493,44 @@ class NovaAccessibilityService : AccessibilityService() {
         targetClassName: String? = null,
         requireEditable: Boolean
     ): AccessibilityNodeInfo? {
-        for (root in collectInteractiveRoots()) {
-            val found = findBestMatchingNode(
+        val (screenW, screenH) = getRealScreenSize()
+        val roots = collectInteractiveRoots()
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = -1
+        var bestArea = Long.MAX_VALUE
+        val minScore = if (requireEditable) 1 else SkydiveNodeMatcher.MIN_TRUSTED_SCORE
+
+        roots.forEachIndexed { idx, root ->
+            val windowPriority = (roots.size - idx).coerceIn(1, 10)
+            val result = findBestMatchingNodeScored(
                 root = root,
                 targetText = targetText,
                 targetDescription = targetDescription,
                 targetViewId = targetViewId,
                 targetClassName = targetClassName,
-                requireEditable = requireEditable
-            )
-            if (found != null) return found
+                requireEditable = requireEditable,
+                screenW = screenW,
+                screenH = screenH,
+                windowPriority = windowPriority,
+                minScore = minScore
+            ) ?: return@forEachIndexed
+            val (score, area, node) = result
+            if (score > bestScore || (score == bestScore && area < bestArea)) {
+                bestScore = score
+                bestArea = area
+                bestNode = node
+            }
         }
-        return null
+        return bestNode
     }
 
     private suspend fun dispatchTapGesture(x: Float, y: Float): Boolean {
-        markProgrammaticActionWindow()
+        markProgrammaticActionWindow(1_600L)
         val path = Path().apply {
             moveTo(x, y)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 38L))
             .build()
         return dispatchGestureAwait(gesture)
     }
@@ -1457,7 +1551,7 @@ class NovaAccessibilityService : AccessibilityService() {
             null
         )
         if (!dispatched) return false
-        return withTimeoutOrNull(2500L) { deferred.await() } ?: false
+        return withTimeoutOrNull(2200L) { deferred.await() } ?: false
     }
 
     private fun findBestMatchingNode(
@@ -1468,52 +1562,90 @@ class NovaAccessibilityService : AccessibilityService() {
         targetClassName: String? = null,
         requireEditable: Boolean
     ): AccessibilityNodeInfo? {
-        val candidates = mutableListOf<Pair<Int, AccessibilityNodeInfo>>()
-        val viewIdQuery = targetViewId?.trim()?.lowercase().orEmpty()
-        val textQuery = targetText?.trim()?.lowercase().orEmpty()
-        val descQuery = targetDescription?.trim()?.lowercase().orEmpty()
-        val classQuery = targetClassName?.trim()?.lowercase().orEmpty()
+        val (screenW, screenH) = getRealScreenSize()
+        return findBestMatchingNodeScored(
+            root = root,
+            targetText = targetText,
+            targetDescription = targetDescription,
+            targetViewId = targetViewId,
+            targetClassName = targetClassName,
+            requireEditable = requireEditable,
+            screenW = screenW,
+            screenH = screenH,
+            windowPriority = 5,
+            minScore = if (requireEditable) 1 else SkydiveNodeMatcher.MIN_TRUSTED_SCORE
+        )?.third
+    }
 
-        traverseNodes(root, depth = 0, maxDepth = 18) { node ->
+    private fun findBestMatchingNodeScored(
+        root: AccessibilityNodeInfo,
+        targetText: String?,
+        targetDescription: String?,
+        targetViewId: String?,
+        targetClassName: String?,
+        requireEditable: Boolean,
+        screenW: Int,
+        screenH: Int,
+        windowPriority: Int,
+        minScore: Int
+    ): Triple<Int, Long, AccessibilityNodeInfo>? {
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        val candidates = mutableListOf<UiNodeCandidate>()
+        val rect = Rect()
+
+        traverseNodes(root, depth = 0, maxDepth = 20) { node ->
+            if (!node.isVisibleToUser) return@traverseNodes
             if (requireEditable && !node.isEditable) return@traverseNodes
-
-            val nodeId = node.viewIdResourceName?.lowercase().orEmpty()
-            val nodeText = node.text?.toString()?.trim()?.lowercase().orEmpty()
-            val nodeDesc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
-            val nodeClass = node.className?.toString()?.substringAfterLast('.')?.lowercase().orEmpty()
-            val nodeHint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                node.hintText?.toString()?.trim()?.lowercase().orEmpty()
+            node.getBoundsInScreen(rect)
+            if (rect.isEmpty || rect.width() < 4 || rect.height() < 4) return@traverseNodes
+            val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                node.hintText?.toString().orEmpty()
             } else {
                 ""
             }
-
-            var score = 0
-            if (viewIdQuery.isNotEmpty() && nodeId.contains(viewIdQuery)) score += 100
-            if (textQuery.isNotEmpty()) {
-                if (nodeText == textQuery) score += 90
-                else if (nodeText.contains(textQuery)) score += 55
-                else if (nodeHint.contains(textQuery)) score += 45
-            }
-            if (descQuery.isNotEmpty()) {
-                if (nodeDesc == descQuery) score += 85
-                else if (nodeDesc.contains(descQuery)) score += 50
-            }
-            if (score > 0 && classQuery.isNotEmpty() && nodeClass == classQuery) {
-                score += 15
-            }
-            if (requireEditable && (viewIdQuery.isEmpty() && textQuery.isEmpty() && descQuery.isEmpty())) {
-                score += 10
-            }
-            if (requireEditable && (nodeId.contains("url_bar") || nodeId.contains("search"))) {
-                score += 40
-            }
-
-            if (score > 0) {
-                candidates += score to node
-            }
+            nodes += node
+            candidates += UiNodeCandidate(
+                text = node.text?.toString().orEmpty(),
+                contentDescription = node.contentDescription?.toString().orEmpty(),
+                hintText = hint,
+                viewId = node.viewIdResourceName.orEmpty(),
+                className = node.className?.toString().orEmpty(),
+                leftPx = rect.left,
+                topPx = rect.top,
+                rightPx = rect.right,
+                bottomPx = rect.bottom,
+                isVisible = node.isVisibleToUser,
+                isEditable = node.isEditable,
+                isClickable = node.isClickable || node.isCheckable,
+                isFocused = node.isFocused,
+                windowPriority = windowPriority
+            )
         }
 
-        return candidates.maxByOrNull { it.first }?.second
+        val bestIdx = SkydiveNodeMatcher.pickBestCandidateIndex(
+            candidates = candidates,
+            targetText = targetText,
+            targetDescription = targetDescription,
+            targetViewId = targetViewId,
+            targetClassName = targetClassName,
+            requireEditable = requireEditable,
+            screenWidthPx = screenW,
+            screenHeightPx = screenH,
+            minScore = minScore
+        ) ?: return null
+
+        val bestCand = candidates[bestIdx]
+        val score = SkydiveNodeMatcher.scoreCandidate(
+            candidate = bestCand,
+            targetText = targetText,
+            targetDescription = targetDescription,
+            targetViewId = targetViewId,
+            targetClassName = targetClassName,
+            requireEditable = requireEditable,
+            screenWidthPx = screenW,
+            screenHeightPx = screenH
+        )
+        return Triple(score, bestCand.areaPx, nodes[bestIdx])
     }
 
     private fun findFirstEditableNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -1537,11 +1669,19 @@ class NovaAccessibilityService : AccessibilityService() {
     }
 
     private fun findClickableAncestor(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val (screenW, screenH) = getRealScreenSize()
+        val rect = Rect()
         var current: AccessibilityNodeInfo? = node
         repeat(5) {
-            if (current == null) return null
-            if (current!!.isClickable) return current
-            current = current!!.parent
+            val candidate = current ?: return null
+            if (candidate.isClickable) {
+                candidate.getBoundsInScreen(rect)
+                if (SkydiveNodeMatcher.isSafeClickableContainer(rect.width(), rect.height(), screenW, screenH)) {
+                    return candidate
+                }
+                return null
+            }
+            current = candidate.parent
         }
         return null
     }
@@ -1598,6 +1738,9 @@ class NovaAccessibilityService : AccessibilityService() {
 
         @Volatile
         private var programmaticActionSuppressUntilMs: Long = 0L
+
+        @Volatile
+        private var lastProgrammaticActionEndMs: Long = 0L
 
         private val programmaticActionDepth = AtomicInteger(0)
 

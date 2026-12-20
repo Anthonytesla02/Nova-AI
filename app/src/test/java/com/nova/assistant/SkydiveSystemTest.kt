@@ -276,4 +276,68 @@ class SkydiveSystemTest {
         )
         assertFalse(com.nova.assistant.domain.SleepCommandDetector.isSleepCommand(""))
     }
+
+    @Test
+    fun nodeMatcherSelectsExactChatRowOverPreviewNeighborAndGiantWrapper() {
+        val candidates = listOf(
+            // Giant full-screen RecyclerView/container accidentally referencing query
+            com.nova.assistant.domain.UiNodeCandidate(
+                text = "NADUTEY",
+                leftPx = 0, topPx = 0, rightPx = 1080, bottomPx = 2200,
+                isVisible = true, isClickable = false
+            ),
+            // Invisible stale cached node
+            com.nova.assistant.domain.UiNodeCandidate(
+                text = "NADUTEY",
+                leftPx = 100, topPx = 300, rightPx = 600, bottomPx = 380,
+                isVisible = false, isClickable = true
+            ),
+            // Neighboring chat row preview merely mentioning the name
+            com.nova.assistant.domain.UiNodeCandidate(
+                text = "Ama: Did you call NADUTEY yesterday about the keys?",
+                leftPx = 160, topPx = 700, rightPx = 1000, bottomPx = 780,
+                isVisible = true, isClickable = true
+            ),
+            // True exact target chat row ("NADUTEY")
+            com.nova.assistant.domain.UiNodeCandidate(
+                text = "NADUTEY",
+                leftPx = 180, topPx = 920, rightPx = 620, bottomPx = 990,
+                isVisible = true, isClickable = true
+            )
+        )
+
+        val picked = com.nova.assistant.domain.SkydiveNodeMatcher.pickBestCandidateIndex(
+            candidates = candidates,
+            targetText = "NADUTEY",
+            targetDescription = "NADUTEY",
+            targetViewId = null,
+            screenWidthPx = 1080,
+            screenHeightPx = 2400
+        )
+        assertEquals(3, picked)
+
+        // Weak/unrelated text returns null (prevents blind mis-click fallback)
+        assertNull(
+            com.nova.assistant.domain.SkydiveNodeMatcher.pickBestCandidateIndex(
+                candidates = candidates,
+                targetText = "NonExistentChatXYZ",
+                targetDescription = "NonExistentChatXYZ",
+                targetViewId = null,
+                screenWidthPx = 1080,
+                screenHeightPx = 2400
+            )
+        )
+
+        // Stale cached label protection
+        assertTrue(com.nova.assistant.domain.SkydiveNodeMatcher.labelsCompatible("NADUTEY (2)", "nadutey"))
+        assertFalse(com.nova.assistant.domain.SkydiveNodeMatcher.labelsCompatible("Ama Mensah", "NADUTEY"))
+
+        // Safe clickable ancestor guard prevents climbing to full-screen lists
+        assertTrue(com.nova.assistant.domain.SkydiveNodeMatcher.isSafeClickableContainer(1020, 180, 1080, 2400))
+        assertFalse(com.nova.assistant.domain.SkydiveNodeMatcher.isSafeClickableContainer(1080, 1800, 1080, 2400))
+
+        // Speed tiers remain strictly ordered with Turbo faster than Balanced
+        assertTrue(SkydiveSpeedTier.TURBO.minFrameIntervalMs < SkydiveSpeedTier.BALANCED.minFrameIntervalMs)
+        assertTrue(SkydiveSpeedTier.TURBO.postActionDelayMs < SkydiveSpeedTier.BALANCED.postActionDelayMs)
+    }
 }

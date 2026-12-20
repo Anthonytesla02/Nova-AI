@@ -146,10 +146,17 @@ object GeminiLiveProtocol {
                 putJsonObject("realtimeInputConfig") {
                     putJsonObject("automaticActivityDetection") {
                         put("disabled", false)
-                        put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
-                        put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
-                        put("prefixPaddingMs", 200)
-                        put("silenceDurationMs", 700)
+                        if (enableSkydiveTools) {
+                            put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                            put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                            put("prefixPaddingMs", 120)
+                            put("silenceDurationMs", 380)
+                        } else {
+                            put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
+                            put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
+                            put("prefixPaddingMs", 200)
+                            put("silenceDurationMs", 700)
+                        }
                     }
                     put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
                 }

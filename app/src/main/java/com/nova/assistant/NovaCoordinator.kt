@@ -1397,16 +1397,16 @@ class NovaCoordinator(
             // Brief settle pause between chained batch steps (and refresh element index for subsequent steps)
             if (idx < stepsToRun.lastIndex) {
                 val betweenDelay = when (step.action) {
-                    SkydiveActionType.OPEN_APP -> 240L
-                    SkydiveActionType.TYPE_TEXT -> 260L
-                    else -> 280L
+                    SkydiveActionType.OPEN_APP -> 110L
+                    SkydiveActionType.TYPE_TEXT -> 100L
+                    else -> 125L
                 }
                 delay(betweenDelay)
                 if (!ok) {
                     // Stop batch early so model can inspect fresh screen and adapt
                     break
                 }
-                accessibility.captureIndexedUiElements(maxElements = 45)
+                accessibility.captureIndexedUiElements(maxElements = 72)
             }
         }
 
@@ -1479,27 +1479,24 @@ class NovaCoordinator(
     ): Pair<Boolean, String> {
         return when (action.action) {
             SkydiveActionType.TAP -> {
-                val target = accessibility.resolveTargetNorm(
-                    elementId = action.elementId,
-                    xNorm = action.xNorm,
-                    yNorm = action.yNorm,
-                    targetText = action.targetText,
-                    targetViewId = action.targetViewId
-                )
-                if (target != null) {
-                    animateCursorTo(target.first, target.second, SkydiveCursorPhase.CLICKING, stepCaption)
-                    emitEphemeralTapRipple(target.first, target.second, action.caption)
-                }
+                val isTurbo = _skydiveStatus.value.speedTier == SkydiveSpeedTier.TURBO
                 val res = accessibility.clickSmartElement(
                     elementId = action.elementId,
                     xNorm = action.xNorm,
                     yNorm = action.yNorm,
                     targetText = action.targetText,
-                    targetViewId = action.targetViewId
+                    targetViewId = action.targetViewId,
+                    onTargetResolved = { rx, ry ->
+                        animateCursorTo(
+                            rx,
+                            ry,
+                            SkydiveCursorPhase.CLICKING,
+                            stepCaption,
+                            glideDelayMs = if (isTurbo) 28L else 60L
+                        )
+                        emitEphemeralTapRipple(rx, ry, action.caption)
+                    }
                 )
-                if (res.resolvedXNorm != null && res.resolvedYNorm != null && target == null) {
-                    animateCursorTo(res.resolvedXNorm, res.resolvedYNorm, SkydiveCursorPhase.CLICKING, stepCaption, glideDelayMs = 90L)
-                }
                 res.success to res.detail
             }
 
@@ -1665,7 +1662,7 @@ class NovaCoordinator(
         yNorm: Float,
         actionPhase: SkydiveCursorPhase,
         label: String?,
-        glideDelayMs: Long = 200L
+        glideDelayMs: Long = 55L
     ) {
         if (!settings.value.skydiveCursorEnabled) return
         val clampedX = xNorm.coerceIn(0f, 1000f)
@@ -1709,7 +1706,7 @@ class NovaCoordinator(
             label = label?.take(34),
             actionToken = System.nanoTime()
         )
-        delay(110L)
+        delay(40L)
         _skydiveCursor.value = SkydiveCursorState(
             visible = true,
             xNorm = endXNorm.coerceIn(0f, 1000f),

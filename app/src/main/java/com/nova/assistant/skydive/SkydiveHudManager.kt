@@ -2,7 +2,9 @@ package com.nova.assistant.skydive
 
 import android.content.Context
 import android.graphics.PixelFormat
+import android.os.Build
 import android.provider.Settings
+import android.util.DisplayMetrics
 import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.MotionEvent
@@ -243,7 +245,11 @@ class SkydiveHudManager(
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
-        )
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
 
         // CRITICAL: Compose's WindowRecomposer resolves ViewTreeLifecycleOwner on the root View
         // passed to WindowManager.addView() — setting it on BOTH container and ComposeView prevents
@@ -337,9 +343,9 @@ class SkydiveHudManager(
                 when (event.actionMasked) {
                     MotionEvent.ACTION_MOVE -> {
                         if (dragging) {
-                            val metrics = hostContext.resources.displayMetrics
-                            val maxX = (metrics.widthPixels - width).coerceAtLeast(0).toFloat()
-                            val maxY = (metrics.heightPixels - height).coerceAtLeast(0).toFloat()
+                            val (screenW, screenH) = getOverlayRealScreenSize(hostContext, wm)
+                            val maxX = (screenW - width).coerceAtLeast(0).toFloat()
+                            val maxY = (screenH - height).coerceAtLeast(0).toFloat()
                             pillExactX = (startX + (event.rawX - downRawX)).coerceIn(0f, maxX)
                             pillExactY = (startY + (event.rawY - downRawY)).coerceIn(0f, maxY)
                             params.x = pillExactX.roundToInt()
@@ -416,9 +422,9 @@ private fun SkydiveCursorLayer(
     val clickRingProgress = remember { Animatable(0f) }
 
     val glideDurationMs = when (cursor.phase) {
-        SkydiveCursorPhase.DRAGGING -> 280
-        SkydiveCursorPhase.MOVING -> 230
-        else -> 160
+        SkydiveCursorPhase.DRAGGING -> 160
+        SkydiveCursorPhase.MOVING -> 120
+        else -> 95
     }
 
     LaunchedEffect(cursor.xNorm, cursor.yNorm, cursor.phase) {
@@ -463,7 +469,7 @@ private fun SkydiveCursorLayer(
             SkydiveCursorPhase.DRAGGING -> 0.92f
             else -> 1f
         },
-        animationSpec = tween(durationMillis = 100),
+        animationSpec = tween(durationMillis = 65),
         label = "cursor_scale"
     )
 
@@ -602,9 +608,9 @@ private fun SkydiveCursorLayer(
         // Compact floating action badge right next to the cursor pointer
         val label = cursor.label?.takeIf { it.isNotBlank() }
         if (label != null) {
-            val metrics = androidx.compose.ui.platform.LocalContext.current.resources.displayMetrics
-            val wPx = metrics.widthPixels.coerceAtLeast(1)
-            val hPx = metrics.heightPixels.coerceAtLeast(1)
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            val wm = remember(ctx) { ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager }
+            val (wPx, hPx) = getOverlayRealScreenSize(ctx, wm)
             val (px, py) = SkydiveEngineHelper.normalizedToPixels(
                 xNorm = animX.value,
                 yNorm = animY.value,
@@ -1111,4 +1117,25 @@ private fun SkydiveControlPillCard(
             }
         }
     }
+}
+
+private fun getOverlayRealScreenSize(context: Context, wm: WindowManager?): Pair<Int, Int> {
+    if (wm != null) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = runCatching { wm.currentWindowMetrics.bounds }.getOrNull()
+            if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                return bounds.width() to bounds.height()
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            runCatching { wm.defaultDisplay.getRealMetrics(dm) }
+            if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                return dm.widthPixels to dm.heightPixels
+            }
+        }
+    }
+    val fallback = context.resources.displayMetrics
+    return fallback.widthPixels.coerceAtLeast(1) to fallback.heightPixels.coerceAtLeast(1)
 }

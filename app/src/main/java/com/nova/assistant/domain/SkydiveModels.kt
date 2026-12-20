@@ -58,21 +58,21 @@ enum class SkydiveSpeedTier(
 ) {
     BALANCED(
         label = "Balanced",
-        description = "Adaptive ~1 FPS stream with static-screen backoff to save battery and bandwidth.",
-        minFrameIntervalMs = 1_000L,
-        idleBackoffMaxMs = 2_400L,
-        postActionDelayMs = 460L,
+        description = "Fast adaptive ~1.25 FPS stream with static-screen backoff to save battery and bandwidth.",
+        minFrameIntervalMs = 800L,
+        idleBackoffMaxMs = 2_000L,
+        postActionDelayMs = 260L,
         maxDimensionPx = 768,
-        jpegQuality = 62
+        jpegQuality = 60
     ),
     TURBO(
         label = "Turbo",
-        description = "Fastest screen feedback (~1.6 FPS active) for rapid hands-free Android co-pilot tasks.",
-        minFrameIntervalMs = 600L,
-        idleBackoffMaxMs = 1_400L,
-        postActionDelayMs = 340L,
-        maxDimensionPx = 840,
-        jpegQuality = 64
+        description = "Ultra-fast screen feedback (~2.2 FPS active) for rapid, emergency-grade hands-free tasks.",
+        minFrameIntervalMs = 450L,
+        idleBackoffMaxMs = 1_100L,
+        postActionDelayMs = 140L,
+        maxDimensionPx = 768,
+        jpegQuality = 56
     );
 
     companion object {

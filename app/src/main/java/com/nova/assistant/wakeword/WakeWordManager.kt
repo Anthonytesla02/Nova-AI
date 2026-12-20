@@ -277,6 +277,7 @@ class WakeWordManager(
             )
         }
 
+        WakeWordKeepaliveReceiver.scheduleNextPing(context)
         val started = WakeWordService.startStandby(context)
         if (started.isFailure) {
             val err = started.exceptionOrNull()?.localizedMessage
@@ -295,6 +296,7 @@ class WakeWordManager(
         isConnectingLiveFromWake = false
         isEndingConversation.set(false)
         WakeWordBootGuard.markCleared(context)
+        WakeWordKeepaliveReceiver.cancelNextPing(context)
         settingsRepository.setWakeWordEnabled(false)
         WakeWordService.stopStandby(context)
         updateStatus {
@@ -491,7 +493,7 @@ class WakeWordManager(
             val wwSettings = settingsSnapshot.toWakeWordSettings()
 
             // Allow Android audio HAL a brief settle window after AudioRecord.release()
-            delay(85L)
+            delay(45L)
 
             updateStatus {
                 copy(

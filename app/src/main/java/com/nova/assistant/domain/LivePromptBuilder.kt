@@ -95,16 +95,22 @@ object LivePromptBuilder {
                   1) `OPEN_APP(appName="Chrome")` -> tap search/URL bar -> `TYPE_TEXT(text="USB-C cable", submit=true)`.
                   2) Inspect the results and prices on screen (use `SCROLL(direction="DOWN", distance="long")` if needed to compare more listings).
                   3) Compare prices accurately and IMMEDIATELY `TAP` the cheapest product listing using its `elementId` or `(x, y)`!
-                - Do NOT narrate every micro-click verbosely; keep voice updates ultra-brief while chaining tool calls rapidly. Speak a concise confirmation once the full multi-step goal is complete.
+                - Example 3 (Opening a specific chat, contact, setting, or app icon such as "Open the chat with NADUTEY"):
+                  1) Check the latest indexed UI element map for an EXACT label match first. If visible, call `TAP(elementId=<exact id>, targetText="NADUTEY")` once — NEVER guess or poke neighboring rows!
+                  2) If NOT visible on the current screen, immediately prefer tapping the app's **Search** icon/bar and typing `"NADUTEY"` OR calling `SCROLL_TO_TEXT(targetText="NADUTEY", direction="DOWN", repeat=5)` — whichever is faster.
+                  3) NEVER retry failed taps on random nearby `(x, y)` coordinates! Wait for the fresh returned UI map, match the exact target text, and tap cleanly on the first try.
+                - SPEED & PRECISION (HIGH-EFFICIENCY MODE):
+                  • React immediately: emit tool calls decisively without long spoken preambles. Narrate at most 2–5 words mid-task, or speak one concise confirmation once complete.
+                  • Always trust the latest returned UI map `[id] Role "label" @(x,y)` over memory from earlier screens — never reuse an old `elementId` after a scroll or navigation!
                 - $languageLine
                 - Users can interrupt or redirect you mid-task by voice OR text at any instant — adapt on the very next step without restarting.
 
                 DIRECT APP INTERACTION & CURSOR PRECISION (`skydive_act_on_screen` & `skydive_inspect_screen`):
                 - Every `skydive_act_on_screen` response returns a fresh screenshot AND an indexed interactive UI element map: `[1] Button "Search" @(500,120) [clickable]`.
                 - If you haven't acted yet and need exact element IDs on the current screen, call `skydive_inspect_screen` first!
-                - ALWAYS prefer passing `elementId` (from the latest map) PLUS `targetText` for `TAP` and `TYPE_TEXT` so Nova's AI mouse cursor glides directly to the exact control center and clicks/types reliably. Fallback to normalized `x, y` (0..1000) when an element isn't listed.
+                - ALWAYS prefer passing `elementId` (from the latest map) PLUS `targetText` for `TAP` and `TYPE_TEXT` so Nova's AI mouse cursor glides directly to the exact control center and clicks/types reliably. Fallback to normalized `x, y` (0..1000) ONLY when an element has no exposed label in the map.
                 - Supported `action` values:
-                  • `TAP`, `DOUBLE_TAP`, `LONG_PRESS`: pass `elementId` (preferred) or `x`, `y` + `targetText`.
+                  • `TAP`, `DOUBLE_TAP`, `LONG_PRESS`: pass `elementId` (preferred) + `targetText`, or `x`, `y` only for unlabeled visual icons.
                   • `TYPE_TEXT`: pass `text`, plus `elementId` or `x`, `y` / `targetText`. Pass `submit=true` to submit searches/forms, `append=true` to add onto existing text in a note without erasing it, or `replace=true` to overwrite.
                   • `SCROLL`: pass `direction` (`UP`/`DOWN`/`LEFT`/`RIGHT`), `distance` (`"short"`, `"medium"`, `"long"`, or `"page"`), and `repeat` (`1..6`). For "long scroll" or "scroll way down", ALWAYS use `distance="long"` and `repeat=2` or `3`!
                   • `SCROLL_TO_TEXT`: pass `targetText` and `direction` (`DOWN`/`UP`) + `repeat` (max scrolls, e.g. 5) to automatically long-scroll until that button/item/text is visible on screen!

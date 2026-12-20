@@ -148,6 +148,7 @@ class WakeWordService : Service() {
             ACTION_STOP_STANDBY -> {
                 intentionalStop.set(true)
                 recoveryJob?.cancel()
+                WakeWordKeepaliveReceiver.cancelNextPing(this)
                 WakeWordBootGuard.markCleared(this)
                 serviceScope.launch {
                     wakeWordManager.disableWakeWordStandby()
@@ -172,6 +173,7 @@ class WakeWordService : Service() {
             ACTION_START_STANDBY -> {
                 intentionalStop.set(false)
                 recoveryAttemptCount = 0
+                WakeWordKeepaliveReceiver.scheduleNextPing(this)
                 startOrResumeCapture(forceReopen = false)
             }
 
@@ -457,11 +459,10 @@ class WakeWordService : Service() {
         preferFallbackMicSource = (attempt % 2 == 0)
 
         val delayMs = when (attempt) {
-            1 -> 1_200L
-            2 -> 3_000L
-            3 -> 7_500L
-            4 -> 15_000L
-            else -> 30_000L
+            1 -> 900L
+            2 -> 2_000L
+            3 -> 4_000L
+            else -> 8_000L
         }
 
         // Keep state in STARTING (not sticky ERROR) so background self-healing keeps retrying seamlessly
@@ -710,10 +711,10 @@ class WakeWordService : Service() {
                             consecutiveFlatFrames++
                             latestConsecutiveFlatFrames.set(consecutiveFlatFrames)
                             val isHardwareMuted = audioManager?.isMicrophoneMute == true
-                            if (consecutiveFlatFrames >= 140 &&
+                            if (consecutiveFlatFrames >= 90 &&
                                 !isHardwareMuted &&
                                 !isOsMicSilenced.get() &&
-                                nowMs - lastSilenceRefreshMs >= 25_000L
+                                nowMs - lastSilenceRefreshMs >= 12_000L
                             ) {
                                 lastSilenceRefreshMs = nowMs
                                 recoveryReason = "Audio HAL went silent after idle"
@@ -828,9 +829,9 @@ class WakeWordService : Service() {
         const val ACTION_PREPARE_STANDBY_PAUSED = "com.nova.assistant.wakeword.PREPARE_PAUSED"
         const val ACTION_RESUME_STANDBY = "com.nova.assistant.wakeword.RESUME"
 
-        private const val WATCHDOG_INTERVAL_MS = 15_000L
-        private const val STALL_TIMEOUT_MS = 12_000L
-        private const val POST_SLEEP_IDLE_MS = 45_000L
+        private const val WATCHDOG_INTERVAL_MS = 10_000L
+        private const val STALL_TIMEOUT_MS = 9_000L
+        private const val POST_SLEEP_IDLE_MS = 35_000L
         private const val FLAT_SILENCE_RMS_THRESHOLD = 0.00005f
 
         private val activeInstance = AtomicReference<WakeWordService?>(null)

@@ -30,14 +30,14 @@ enum class WakeWordSensitivity(
         description = "Recommended accuracy and battery balance for everyday standby.",
         keywordsScore = 1.55f,
         keywordsThreshold = 0.24f,
-        minRmsGate = 0.0035f
+        minRmsGate = 0.0022f
     ),
     HIGH(
         label = "Responsive",
         description = "Picks up softer \"Hey Nova\" from farther away.",
         keywordsScore = 1.85f,
         keywordsThreshold = 0.16f,
-        minRmsGate = 0.0018f
+        minRmsGate = 0.0013f
     );
 
     companion object {
